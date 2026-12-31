@@ -19,6 +19,9 @@ from app.models.dlt_forecast import DLTForecast
 from app.models.dlt_history import DLTHistory
 from app.models.ssq_forecast import SSQForecast
 from app.models.ssq_history import SSQHistory
+from app.services.game_registry import (
+    all_lottery_types, digit_columns, forecast_model, history_model, is_digit,
+)
 from app.services.number_utils import extract_history_numbers, extract_forecast_numbers
 
 logger = logging.getLogger(__name__)
@@ -42,6 +45,33 @@ LOTTERY_RULES = {
         'blue_count': 2,
         'red_max': 35,
         'blue_max': 12
+    },
+    'fc3d': {
+        'name': '福彩3D',
+        'draw_days': [1, 2, 3, 4, 5, 6, 7],
+        'draw_count': 7,
+        'red_count': 3,
+        'blue_count': 0,
+        'red_max': 9,
+        'blue_max': 0
+    },
+    'pl3': {
+        'name': '排列三',
+        'draw_days': [1, 2, 3, 4, 5, 6, 7],
+        'draw_count': 7,
+        'red_count': 3,
+        'blue_count': 0,
+        'red_max': 9,
+        'blue_max': 0
+    },
+    'pl5': {
+        'name': '排列五',
+        'draw_days': [1, 2, 3, 4, 5, 6, 7],
+        'draw_count': 7,
+        'red_count': 5,
+        'blue_count': 0,
+        'red_max': 9,
+        'blue_max': 0
     }
 }
 
@@ -101,14 +131,10 @@ async def get_today_forecasts(lottery_type='ssq'):
         target_date = get_target_draw_date(lottery_type)
         if target_date is None:
             return []
-        if lottery_type == 'ssq':
-            query = select(SSQForecast).where(
-                SSQForecast.forecast_date == target_date
-            ).order_by(SSQForecast.create_time.desc())
-        else:
-            query = select(DLTForecast).where(
-                DLTForecast.forecast_date == target_date
-            ).order_by(DLTForecast.create_time.desc())
+        model = forecast_model(lottery_type)
+        query = select(model).where(
+            model.forecast_date == target_date
+        ).order_by(model.create_time.desc())
         result = await db.execute(query)
         records = result.scalars().all()
 
@@ -141,6 +167,27 @@ async def analyze_best_recommendation(forecasts, lottery_type='ssq'):
     red_upper = rule['red_max']
     blue_upper = rule['blue_max']
 
+    # 数字型彩种：每位独立取「加权出现最多的数字」，位序即开奖位序
+    if is_digit(lottery_type):
+        per_position = [Counter() for _ in range(num_red)]
+        total_weight = 0.0
+        for f in forecasts:
+            weight = f.quality_score or 0.5
+            reds, _ = extract_forecast_numbers(lottery_type, f)
+            for i in range(min(num_red, len(reds))):
+                per_position[i][int(reds[i])] += weight
+            total_weight += weight
+
+        recommended = [
+            (counter.most_common(1)[0][0] if counter else 0)
+            for counter in per_position
+        ]
+        return {
+            "red": recommended,
+            "blue": [],
+            "confidence": round(total_weight / len(forecasts), 3),
+        }
+
     red_counter = Counter()
     blue_counter = Counter()
     total_weight = 0.0
@@ -159,19 +206,23 @@ async def analyze_best_recommendation(forecasts, lottery_type='ssq'):
 
     recommended_reds = [num for num, _ in red_most]
     while len(recommended_reds) < num_red:
-        missing = random.choice([x for x in range(1, red_upper + 1) if x not in recommended_reds])
+        missing = random.choice(
+            [x for x in range(1, red_upper + 1) if x not in recommended_reds])
         recommended_reds.append(missing)
     recommended_reds.sort()
 
     recommended_blues = [num for num, _ in blue_most]
     while len(recommended_blues) < num_blue:
-        missing = random.choice([x for x in range(1, blue_upper + 1) if x not in recommended_blues])
+        missing = random.choice(
+            [x for x in range(1, blue_upper + 1) if x not in recommended_blues])
         recommended_blues.append(missing)
     recommended_blues.sort()
 
+    blue_value = recommended_blues if len(recommended_blues) > 1 else recommended_blues[0]
+
     return {
         "red": recommended_reds,
-        "blue": recommended_blues if len(recommended_blues) > 1 else recommended_blues[0],
+        "blue": blue_value,
         "confidence": round(total_weight / len(forecasts), 3) if forecasts else 0
     }
 
@@ -245,14 +296,10 @@ async def get_today_latest_result(lottery_type='ssq'):
         return None
 
     async with AsyncSessionLocal() as db:
-        if lottery_type == 'ssq':
-            query = select(SSQHistory).where(
-                SSQHistory.draw_date == today
-            ).order_by(SSQHistory.issue_num.desc()).limit(1)
-        else:
-            query = select(DLTHistory).where(
-                DLTHistory.draw_date == today
-            ).order_by(DLTHistory.issue_num.desc()).limit(1)
+        model = history_model(lottery_type)
+        query = select(model).where(
+            model.draw_date == today
+        ).order_by(model.issue_num.desc()).limit(1)
         result = await db.execute(query)
         return result.scalar_one_or_none()
 
@@ -278,6 +325,8 @@ async def get_upcoming_draw_info(lottery_type='ssq'):
 
 # ==================== 历史相似度过滤 ====================
 DEFAULT_THRESHOLD = 0.40  # 兜底默认值
+# 数字型彩种相似度口径：同位命中率，仅作展示参考，不参与剔除
+DIGIT_SIM_THRESHOLD = 0.80
 
 
 def _calc_similarity(pred_red, pred_blue, hist_red, hist_blue):
@@ -407,6 +456,10 @@ def self_similarity_sync(metas, lottery_type):
     metas（旧→新）: [{"issue_num", "red": (红...), "blue": (蓝...)}, ...]
     返回 (items, all_sims)，items 每项含 issue_num/max_similarity/matched_history_issue/red/blue。
     """
+    # 数字型彩种：位序敏感，按位命中率计算自相似度
+    if is_digit(lottery_type):
+        return _digit_self_similarity(metas)
+
     rule = LOTTERY_RULES[lottery_type]
     rc, bc = rule['red_count'], rule['blue_count']
     n = len(metas)
@@ -429,6 +482,26 @@ def self_similarity_sync(metas, lottery_type):
             "draw_date": metas[i].get("draw_date"),
             "red": sorted(metas[i]["red"]),
             "blue": sorted(metas[i]["blue"]),
+            "max_similarity": round(max_sim, 4),
+            "matched_history_issue": metas[k]["issue_num"],
+        })
+    return items, all_sims
+
+
+def _digit_self_similarity(metas):
+    """数字型彩种历史自相似度：第 i 期 vs 所有早期，取最大逐位命中率"""
+    arr = np.array([list(m["red"]) for m in metas], dtype=np.int16)
+    items, all_sims = [], []
+    for i in range(1, len(arr)):
+        sims = (arr[:i] == arr[i][None, :]).mean(axis=1)
+        k = int(np.argmax(sims))
+        max_sim = float(sims[k])
+        all_sims.append(max_sim)
+        items.append({
+            "issue_num": metas[i]["issue_num"],
+            "draw_date": metas[i].get("draw_date"),
+            "red": list(metas[i]["red"]),
+            "blue": [],
             "max_similarity": round(max_sim, 4),
             "matched_history_issue": metas[k]["issue_num"],
         })
@@ -474,15 +547,12 @@ async def compute_dynamic_threshold(lottery_type='ssq', sample_size=300):
     阈值 = mean + 1*std（约 84 分位），并 clamp 到 [0.25, 0.60]。
     结果按最新期号缓存，新期导入前不重复计算。
     """
+    if is_digit(lottery_type):
+        # 数字型彩种的相似度口径为「同位命中率」，不做剔除过滤，固定返回宽松阈值
+        return DIGIT_SIM_THRESHOLD
     async with AsyncSessionLocal() as db:
-        if lottery_type == 'ssq':
-            result = await db.execute(
-                select(SSQHistory).order_by(SSQHistory.issue_num)
-            )
-        else:
-            result = await db.execute(
-                select(DLTHistory).order_by(DLTHistory.issue_num)
-            )
+        model = history_model(lottery_type)
+        result = await db.execute(select(model).order_by(model.issue_num))
         rows = result.scalars().all()
 
     if len(rows) < 3:
@@ -499,7 +569,7 @@ _HISTORY_MASK_CACHE = {}
 async def _load_history_masks(lottery_type):
     """加载全部历史开奖（升序）并转为位掩码数组，返回 (hr, hb, issues)；无数据返回 None。
     带最新期号缓存：新期导入后 latest 变化自动重载，同周期内重复请求零 DB 开销。"""
-    hist_model = SSQHistory if lottery_type == 'ssq' else DLTHistory
+    hist_model = history_model(lottery_type)
     async with AsyncSessionLocal() as db:
         # 先轻量取最新期号做缓存失效判断
         latest = (await db.execute(
@@ -518,6 +588,86 @@ async def _load_history_masks(lottery_type):
     return masks
 
 
+# ==================== 数字型彩种相似度（逐位比对） ====================
+# 缓存：{lottery_type: (最新期号, 历史位数矩阵 (H, P), 期号列表)}
+_DIGIT_HISTORY_CACHE = {}
+
+
+def _digit_matrix(rows, lottery_type):
+    """历史 ORM 行 -> (位数矩阵 (H, P), 期号列表)，按行顺序对齐"""
+    cols = digit_columns(lottery_type)
+    arr = np.array(
+        [[int(getattr(r, c, 0) or 0) for c in cols] for r in rows], dtype=np.int16)
+    return arr, [r.issue_num for r in rows]
+
+
+async def _load_digit_history(lottery_type):
+    """加载全部数字型开奖（升序）并转为位数矩阵，带最新期号缓存"""
+    hist_model = history_model(lottery_type)
+    async with AsyncSessionLocal() as db:
+        latest = (await db.execute(
+            select(hist_model.issue_num).order_by(hist_model.issue_num.desc()).limit(1)
+        )).scalar_one_or_none()
+        if latest is None:
+            return None
+        cached = _DIGIT_HISTORY_CACHE.get(lottery_type)
+        if cached is not None and cached[0] == latest:
+            return cached[1], cached[2]
+        rows = (await db.execute(
+            select(hist_model).order_by(hist_model.issue_num))).scalars().all()
+
+    matrix, issues = _digit_matrix(rows, lottery_type)
+    _DIGIT_HISTORY_CACHE[lottery_type] = (latest, matrix, issues)
+    return matrix, issues
+
+
+def _digit_sim_matrix_sync(preds, hist):
+    """
+    批量计算每条预测与全部历史的最大逐位命中率。
+    preds: (F, P) 预测位数；hist: (H, P) 历史位数。
+    返回 (最大相似度数组 (F,), 命中历史行下标数组 (F,))。
+    """
+    preds = np.asarray(preds, dtype=np.int16)
+    out_sim = np.zeros(len(preds), dtype=np.float64)
+    out_idx = np.zeros(len(preds), dtype=np.int64)
+    for i in range(len(preds)):
+        sims = (hist == preds[i][None, :]).mean(axis=1)
+        k = int(np.argmax(sims))
+        out_sim[i] = float(sims[k])
+        out_idx[i] = k
+    return out_sim, out_idx
+
+
+async def _filter_digit_similarity(forecasts, lottery_type):
+    """数字型彩种相似度：按位比对，仅收集展示信息并回写，不做任何剔除"""
+    data = await _load_digit_history(lottery_type)
+    if data is None:
+        return list(forecasts), [], {}, DIGIT_SIM_THRESHOLD
+    hist, issues = data
+
+    preds = [extract_forecast_numbers(lottery_type, f)[0] for f in forecasts]
+    sims, idxs = await asyncio.to_thread(_digit_sim_matrix_sync, preds, hist)
+
+    sim_info = {}
+    for i, f in enumerate(forecasts):
+        sim_info[f.model_version] = {
+            "max_similarity": round(float(sims[i]), 4),
+            "matched_history_issue": issues[int(idxs[i])],
+        }
+
+    # 与选号型一致的幂等标记：同一开奖日/同一最新历史期/同一预测数量只回写一次
+    persist_key = (lottery_type, forecasts[0].forecast_date,
+                   issues[-1] if issues else None, len(forecasts))
+    if persist_key not in _PERSISTED_MARKS:
+        await _persist_similarity_marks(lottery_type, forecasts, sim_info)
+        _PERSISTED_MARKS.add(persist_key)
+        if len(_PERSISTED_MARKS) > _PERSISTED_MARKS_MAX:
+            _PERSISTED_MARKS.clear()
+            _PERSISTED_MARKS.add(persist_key)
+
+    return list(forecasts), [], sim_info, DIGIT_SIM_THRESHOLD
+
+
 async def filter_by_history_similarity(forecasts, lottery_type='ssq'):
     """
     计算预测列表与历史开奖的相似度（位掩码 + numpy 向量化，亚秒级）。
@@ -527,6 +677,10 @@ async def filter_by_history_similarity(forecasts, lottery_type='ssq'):
     """
     if not forecasts:
         return forecasts, [], {}, DEFAULT_THRESHOLD
+
+    # 数字型彩种：逐位比对，位序敏感，走独立口径（选号型的「集合交集」不适用）
+    if is_digit(lottery_type):
+        return await _filter_digit_similarity(forecasts, lottery_type)
 
     # 历史只加载一次，阈值与相似度共用同一份掩码
     masks = await _load_history_masks(lottery_type)
@@ -585,7 +739,7 @@ async def _persist_similarity_marks(lottery_type, forecasts, sim_info):
     """
     if not forecasts:
         return
-    model = SSQForecast if lottery_type == 'ssq' else DLTForecast
+    model = forecast_model(lottery_type)
     table = model.__table__
     forecast_date = forecasts[0].forecast_date
 
@@ -630,8 +784,19 @@ async def lookup_all_table_id(lottery_type, reds, blues):
     在 ssq_all / dlt_all 全组合表中查询匹配的 id。
     ssq_all: red_one..red_six + blue_one
     dlt_all: front_one..front_five + back_one + back_two（但 forecast 存为 red/blue）
+    数字型彩种: {type}_all 的 digit_one..digit_N（位序敏感，不排序）
     返回 id（找不到返回 None）。
     """
+    if is_digit(lottery_type):
+        cols = digit_columns(lottery_type)
+        conds = " AND ".join(f"{c} = :d{i}" for i, c in enumerate(cols))
+        params = {f"d{i}": int(v) for i, v in enumerate(reds)}
+        async with AsyncSessionLocal() as db:
+            row = (await db.execute(
+                text(f"SELECT id FROM {lottery_type}_all WHERE {conds} LIMIT 1"), params
+            )).fetchone()
+        return row[0] if row else None
+
     reds_sorted = sorted(reds)
     if isinstance(blues, list):
         blues_sorted = sorted(blues)
@@ -678,14 +843,18 @@ _ALL_TABLE_COLS = {
     'dlt': ('dlt_all', ('front_one', 'front_two', 'front_three', 'front_four', 'front_five',
                         'back_one', 'back_two')),
 }
+# 数字型彩种全组合表：列按位置顺序存储（位序敏感，不做排序）
+for _lt in all_lottery_types():
+    if is_digit(_lt):
+        _ALL_TABLE_COLS[_lt] = (f"{_lt}_all", tuple(digit_columns(_lt)))
 
 # 全组合表是静态表（号码组合 -> id 的映射永不变），用有界 LRU 缓存查询结果，
 # 同一预测组合重复出现 / 重复打开分析页时零 DB 开销；容量上限防内存膨胀。
-_COMBO_ID_CACHE = {'ssq': OrderedDict(), 'dlt': OrderedDict()}
+_COMBO_ID_CACHE = {lt: OrderedDict() for lt in all_lottery_types()}
 _COMBO_ID_CACHE_MAX = 50000
 # 全组合表空表标记（三态）：None=未知，True=空表(直接短路不查询)，False=有数据。
 # 全组合为离线导入的静态表，导入后需重启服务生效。
-_COMBO_TABLE_EMPTY = {'ssq': None, 'dlt': None}
+_COMBO_TABLE_EMPTY = {lt: None for lt in all_lottery_types()}
 
 
 async def bulk_lookup_all_table_ids(lottery_type, combos, chunk_size=200):
@@ -698,14 +867,18 @@ async def bulk_lookup_all_table_ids(lottery_type, combos, chunk_size=200):
     返回 {((红升序...), (蓝升序...)): id}，未命中的组合不在 dict 中。
     """
     table, cols = _ALL_TABLE_COLS[lottery_type]
+    is_digit_game = is_digit(lottery_type)
 
     # 空表短路：全组合数据未导入时直接返回，避免每次分析都打空表
     if _COMBO_TABLE_EMPTY[lottery_type] is True:
         return {}
 
-    # 去重 + 规范化（号码列在表中按升序存储）
+    # 去重 + 规范化（选号型号码列按升序存储；数字型位序敏感，保持原顺序）
     keys = set()
     for reds, blues in combos:
+        if is_digit_game:
+            keys.add(tuple(int(x) for x in reds))
+            continue
         red_key = tuple(sorted(reds))
         blue_key = tuple(sorted(blues)) if isinstance(blues, (list, tuple, set)) else (blues,)
         keys.add((red_key, blue_key))
@@ -740,8 +913,9 @@ async def bulk_lookup_all_table_ids(lottery_type, combos, chunk_size=200):
                 chunk = missing[start:start + chunk_size]
                 params = {}
                 placeholders = []
-                for idx, (red_key, blue_key) in enumerate(chunk):
-                    vals = list(red_key) + list(blue_key)
+                for idx, key in enumerate(chunk):
+                    # 数字型 key 直接是各位数字元组；选号型 key 为 (前段, 后段)
+                    vals = list(key) if is_digit_game else list(key[0]) + list(key[1])
                     names = [f"v{idx}_{k}" for k in range(len(vals))]
                     placeholders.append("(" + ",".join(f":{n}" for n in names) + ")")
                     params.update(dict(zip(names, vals)))
@@ -755,9 +929,10 @@ async def bulk_lookup_all_table_ids(lottery_type, combos, chunk_size=200):
                 found = set()
                 for row in res.all():
                     vals = tuple(row[1:])  # 跳过 id
-                    red_key = tuple(sorted(vals[:n_red]))
-                    blue_key = tuple(sorted(vals[n_red:]))
-                    key = (red_key, blue_key)
+                    if is_digit_game:
+                        key = tuple(int(v) for v in vals)
+                    else:
+                        key = (tuple(sorted(vals[:n_red])), tuple(sorted(vals[n_red:])))
                     result_map[key] = row[0]
                     cache[key] = row[0]
                     cache.move_to_end(key)
@@ -826,7 +1001,10 @@ async def get_today_analysis_payload(lottery_type: str) -> dict:
     formatted_forecasts = []
     for f in forecasts:
         reds, blues = extract_forecast_numbers(lottery_type, f)
-        red_key, blue_key = tuple(sorted(reds)), tuple(sorted(blues))
+        if is_digit(lottery_type):
+            all_table_id = id_map.get(tuple(int(x) for x in reds))
+        else:
+            all_table_id = id_map.get((tuple(sorted(reds)), tuple(sorted(blues))))
         sim = sim_info.get(f.model_version, {})
         formatted_forecasts.append({
             "red": reds,
@@ -834,7 +1012,7 @@ async def get_today_analysis_payload(lottery_type: str) -> dict:
             "quality_score": f.quality_score,
             "create_time": f.create_time.strftime("%Y-%m-%d %H:%M:%S") if f.create_time else None,
             "model_version": f.model_version,
-            "all_table_id": id_map.get((red_key, blue_key)),
+            "all_table_id": all_table_id,
             "max_similarity": sim.get("max_similarity", 0),
             "matched_history_issue": sim.get("matched_history_issue"),
         })

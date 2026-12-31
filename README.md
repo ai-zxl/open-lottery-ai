@@ -2,441 +2,295 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Python-3.10%2B-blue?logo=python&logoColor=white" alt="Python 3.10+">
+  <img src="https://img.shields.io/badge/PyTorch-2.5.1-EE4C2C?logo=pytorch&logoColor=white" alt="PyTorch">
   <img src="https://img.shields.io/badge/FastAPI-009688?logo=fastapi&logoColor=white" alt="FastAPI">
-  <img src="https://img.shields.io/badge/PyTorch-EE4C2C?logo=pytorch&logoColor=white" alt="PyTorch">
+  <img src="https://img.shields.io/badge/Celery-37814A?logo=celery&logoColor=white" alt="Celery">
   <img src="https://img.shields.io/badge/Vue%203-4FC08D?logo=vuedotjs&logoColor=white" alt="Vue 3">
   <img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT">
 </p>
 
-> 基于 **FastAPI + PyTorch + Transformer + Vue 3** 的**时序序列建模与深度学习工程实践**项目。以公开历史编号数据为样本，验证多标签分类、序列模型、自我学习闭环等算法在弱信号时序数据上的建模效果。
+基于 **FastAPI + PyTorch + Celery + Redis + MySQL + Vue 3** 的时序建模与统计评估工程实践项目，覆盖双色球、大乐透、福彩 3D、排列三、排列五五个彩种，提供因果特征工程、Transformer 多标签建模、严格样本外回测、显著性门控、预算内覆盖优化推荐与可视化展示。
 
-> ⚠️ **重要免责声明**
-> - 本项目仅用于机器学习、时序数据分析与软件工程技术的学习交流，**不构成任何投资或决策建议**。
-> - 样本数据为**独立随机事件**，历史数据不包含未来结果的可预测信息，本项目模型输出的概率/号码**不具备任何实际价值**，**严禁用于任何商业或决策用途**。
-> - 本项目不提供任何销售、交易、代购、代投类服务，请遵守所在地区法律法规。
+> **统计前提与免责声明**
+> - 开奖为独立随机事件。在公平开奖下，任意选号策略的长期期望命中数只由「选了几个号」决定，与「怎么选」无关；算法无法提高长期中奖概率。
+> - 本项目的工程价值在于：统一评估口径、拒绝把回测噪声误判为预测能力、在给定注数预算下用精确概率匹配目标奖级。
+> - 本项目仅用于机器学习与软件工程学习交流，**不构成任何投资或决策建议**，模型输出**不具备实际预测价值**，严禁用于商业或决策用途；不提供任何销售、交易、代购、代投类服务，请遵守所在地区法律法规。
 
-## 🆕 最近更新
+## 目录
 
-- **🔬 复试最优方案（GA 遗传算法优化）**：基于 AI 预测频率分数，使用遗传算法对每个复试档位独立进化号码池；融合热号、冷门反向变异、区间覆盖、奇偶均衡、历史回测命中、档位差异化等 5 维适应度，自动展开 7+1 / 8+2 / 12+4 等全档位组合并入库存档。
-- **🎯 本期模型过滤**：`/models/list?current_period=true` 仅返回最近一期开奖号发布之后训练的本期模型，避免用旧数据推断。
-- **💰 复试命中奖金评估**：自动按官方固定奖级规则计算历史命中金额、奖级分布与浮动奖注数，回填 `forecast_analysis` 表。
+- [核心特性](#核心特性)
+- [支持彩种与精确基线](#支持彩种与精确基线)
+- [技术栈](#技术栈)
+- [系统架构](#系统架构)
+- [快速开始](#快速开始)
+- [算法体系](#算法体系)
+- [目录结构](#目录结构)
+- [API 概览](#api-概览)
+- [配置说明](#配置说明)
+- [训练与调度](#训练与调度)
+- [测试](#测试)
+- [文档索引](#文档索引)
+- [已知限制](#已知限制)
+- [许可证与贡献](#许可证与贡献)
 
-## 🛠 技术栈
+## 核心特性
 
-| 层 | 技术 |
-|---|------|
-| 后端框架 | FastAPI (异步, OpenAPI) |
-| 深度学习 | PyTorch `nn.TransformerEncoder` + 多标签分类（BCEWithLogitsLoss） |
-| 异步任务 | RabbitMQ + Celery |
-| 数据库 | MySQL 8.0 + SQLAlchemy 2.0 (asyncmy 异步 / pymysql 同步) |
-| 缓存 / 状态 | Redis（Celery 结果后端 + 独立异步缓存客户端） |
-| 数据处理 | Pandas + NumPy + scikit-learn (StandardScaler) |
-| 前端 | Vue 3 + Vite + Element Plus + Pinia + ECharts |
-| 部署 | Docker Compose |
+- **因果特征工程**：滚动统计、移动均值/标准差、一阶差分、过去 10 期号码频次（cumsum 差分实现，严格排除当前期），`StandardScaler` 仅在训练段拟合。
+- **双架构 Transformer**：选号型 `LotteryClassifier`（红/蓝双分类头）、数字型 `DigitClassifier`（按位独立分类头）；SDPA FlashAttention、TF32、正弦位置编码、梯度检查点。
+- **工程化训练**：`BCEWithLogitsLoss` + `pos_weight` 类别平衡、AdamW + CosineAnnealingLR、fp16 混合精度、梯度累积与裁剪、显存感知 micro-batch 规划、早停与最佳权重恢复。
+- **严格样本外评估**：按训练截止期号二分定位评估起点、walk-forward 隔离带 `seq_len + 1`、全系统统一加权命中口径、精确超几何/二项分布基线。
+- **多重比较门控**：配对 bootstrap 置信区间、Benjamini-Hochberg FDR / Bonferroni 校正、置换检验「全池最优」零分布，未通过门控不参与推荐加权。
+- **预算内覆盖推荐**：精确枚举可行复式档位，最大化目标奖级概率或期望命中，输出注数、成本、精确概率与诚实提示。
+- **高并发工程细节**：有界 LRU + 双重检查锁缓存、NDJSON 流式批量推断、位掩码 popcount 向量化相似度、批量 upsert、队列深度闸门与孤儿评分懒清理。
 
-## ✨ 核心特性
+## 支持彩种与精确基线
 
-### 🤖 深度学习建模
+彩种规则由 `app/services/game_registry.py` 统一注册，配置、训练、回测、推荐与前端共用同一份定义。
 
-**多标签分类训练**（非回归）：对每个可能号码输出概率，用 BCEWithLogitsLoss + 正样本权重补偿（pos_weight）训练
-- 推断时从概率分布取**确定性 Top-K 号码**（前段取概率最高的 6 个、后段取最高的 1/2 个，升序返回，保证可复现）
-- 训练中实时评估 Top-K **命中率**（技术评估指标，指模型输出与历史样本的吻合比例；前段/后段/综合，按号码个数加权）
-- 质量评分公式：`0.7 × avg(选中前段概率) + 0.3 × avg(选中后段概率)`，clip 到 [0.1, 1.0]
+| 代码 | 名称 | 族 | 规则 | 精确随机基线（统一加权口径） |
+|---|---|---|---|---|
+| `ssq` | 双色球 | numeric | 6/33 + 1/16 | 16.4773% |
+| `dlt` | 大乐透 | numeric | 5/35 + 2/12 | 14.9660% |
+| `fc3d` | 福彩 3D | digit | 3 位，每位 0–9 | 10.0000%（每位） |
+| `pl3` | 排列三 | digit | 3 位，每位 0–9 | 10.0000%（每位） |
+| `pl5` | 排列五 | digit | 5 位，每位 0–9 | 10.0000%（每位） |
 
-**特征工程**：数据库全字段 + 号码频率 + 移动窗口统计
-- 数据集 A：99 维特征（50 基础 + 33 前段频率 + 16 后段频率）+ 49 维 multi-hot 目标 = 148 列
-- 数据集 B：99 维特征（52 基础 + 35 前段频率 + 12 后段频率）+ 47 维 multi-hot 目标 = 146 列
+## 技术栈
 
-**模型结构**：`LotteryClassifier` — 双头分类（前段头 + 后段头），序列特征聚合（last + mean pooling），3 层 MLP 分类头
+| 层 | 技术与实现 |
+|---|---|
+| Web 框架 | FastAPI 0.115 + Uvicorn 0.34 + Pydantic v2 / Pydantic Settings |
+| 深度学习 | PyTorch 2.5.1（`nn.TransformerEncoder`、SDPA/FlashAttention、AMP `GradScaler`、`torch.utils.checkpoint`） |
+| 机器学习 | scikit-learn 1.6（`StandardScaler`）、NumPy 1.26、Pandas 2.2 |
+| 统计评估 | 精确超几何 / 二项分布、Wilson 与正态区间、配对 bootstrap、BH-FDR、置换检验（纯 NumPy/math 实现，无 scipy 依赖） |
+| 任务队列 | Celery 5.6 + Redis broker（`db=2`）/ 结果后端（`db=1`），`visibility_timeout=90000 > time_limit=86400` |
+| 存储 | MySQL 8.0 + SQLAlchemy 2.0（asyncmy 异步 / pymysql 同步）、Redis `db=0` 缓存 |
+| 缓存与并发 | 有界 LRU（模型/标准化器/meta）、`max_issue` 特征失效、双重检查锁、TTL 懒清理、Redis 分布式锁接口 |
+| 智能体 | SentenceTransformer（本地离线缓存嵌入）+ OpenAI 兼容客户端（DeepSeek）+ RAG 提示词模板 |
+| 前端 | Vue 3 + Vite + Element Plus + ECharts + Vue Router |
+| 部署 | `main.py` 一键进程编排、Docker Compose（可选）、Windows `start.bat` |
 
-**训练流程**：验证集时间切分 → Early Stopping (patience ≥ 20，按**验证命中率**而非 loss 选 Best Model) → CosineAnnealingLR → 梯度裁剪 → fp16 混合精度 → Best Model → 训练曲线 + 命中率落盘 JSON
+## 系统架构
 
-**训练细节**：
-- 正样本权重 `pos_weight = (号码空间 - 每注号码数) / 每注号码数`，补偿多标签正负不均衡
-- 命中率 = Top-K 模型输出号码与真实号码交集 / 真实号码数（技术吻合度指标）；综合命中率按前后段号码个数加权
-- 标准化器 `StandardScaler` 仅在训练段拟合（防数据泄漏），multi-hot 目标不参与标准化
-- 单模型回测 GPU 批处理：所有回测期窗口打包一次前向，单模型 <1 秒
-
-**训练脚本**：`batch_train_seqlen.py` 无限循环随机超参搜索，30 秒提交一个任务，CSV 记录 best_val_loss / best_hit_rate 等
-
-### 🔄 自我学习闭环
-
-```
-训练模型 → 逐期回测模型吻合度 → 写入 model_score 表
-                ↓（反馈）
-  ┌─────────────┴──────────────┐
-  │ 智能选模：按回测表现选模型     │
-  │ 集成推断：表现加权融合 Top-5  │ → 推断号码入库
-  └────────────────────────────┘
-```
-
-- **回测服务** (`backtest_service.py`)：逐期 walk-forward 回测，30 期窗口批量前向推理，40 个模型仅需 ~6 秒
-- **集成推断** (`ensemble_service.py`)：按回测表现加权融合 Top-5 模型概率分布，生成推断号码
-- **模型评分** (`model_score` 表)：记录每个模型的前段/后段/综合命中率（技术吻合度），驱动智能选模
-
-**训练侧反馈（P1-P4 自我强化）**：回测结果不仅用于选模，还反向注入下一轮训练：
-
-| 阶段 | 机制 | 实现 |
-|------|------|------|
-| **P1 困难期次加权** | Top-K 模型平均命中率 < 0.3 的期次，训练样本权重 ×2.0 | `get_hard_periods()` → sample_weights |
-| **P2 超参元学习** | 统计 Top-20 模型的 epochs/batch_size/lr 分布，供新训练偏向采样 | `get_top_hyperparams()` |
-| **P3 弱点号码加权** | 未命中率 > 0.7 的号码，对应列 loss 权重 ×2.0 | `get_weak_numbers()` → class_weights |
-| **P4 自适应淘汰** | 回测 hit_total < 阈值的模型优先从磁盘删除（保留本期模型 + Top 榜单） | `cleanup_old_models(low_score_threshold=...)` |
-
-困难期次 / 弱点号码 / 超参分布均带 1 小时进程内缓存，避免每次训练重复计算。
-
-### 🎯 一键智能推断流水线
-
-推断页主按钮「🚀 一键智能推断」串联自我学习闭环（**技术验证用途，模型输出仅作算法效果展示，严禁用于商业或决策用途**），四步自动完成：
-
-```
-提交回测任务（Celery 后台评分，提交即走不阻塞）
-        ↓
-智能选模 → 批量并行推断（全部选中模型一次请求）
-        ↓
-集成融合（按回测表现加权 Top-5；首次运行先等回测出分再融合）
-        ↓
-自动生成复试方案（GA 优化全部档位并写入 forecast_analysis）
+```mermaid
+flowchart LR
+  UI["Vue 3 / Vite<br/>:8888"] -->|HTTP / CORS| API["FastAPI<br/>:8010"]
+  API --> ROUTES["api/routes<br/>health · data · train · predict<br/>models · analysis · evaluation · agent"]
+  ROUTES --> SVC["services<br/>特征 · 模型 · 训练 · 推断 · 回测<br/>评估 · 推荐 · 集成 · 分析"]
+  SVC --> CORE["core<br/>config · database · redis_client<br/>celery_app · queue_guard · migrations"]
+  SVC --> ORM["SQLAlchemy ORM<br/>history · forecast · model_score"]
+  CORE --> MYSQL[("MySQL 8.0")]
+  CORE --> REDIS[("Redis<br/>db0 缓存 / db1 结果 / db2 broker")]
+  API -->|delay| CELERY["Celery Worker / Beat"]
+  CELERY --> TASKS["tasks<br/>training_jobs · evolution_jobs"]
+  TASKS --> SVC
+  SVC --> FILES[("models/{彩种}<br/>.pt · _meta.json · _scaler.joblib")]
 ```
 
-- **批量并行推断** `POST /predict/batch/{lottery_type}`（流式版 `/predict/batch-stream/`）：数据只加载一次，torch 推理经 `asyncio.to_thread` 丢线程池 16 路并行（单推理单线程 `torch.set_num_threads(1)` 避免核数超订，不阻塞事件循环），NDJSON 逐模型推送实时进度（`X-Accel-Buffering: no` 防代理缓冲，前端按 `\n` 切分解析兼容半包粘包）；结果单会话批量入库
-- **前端实时反馈**：进度条展示真实进度（已完成/总数、成功/失败计数与百分比），结果卡片完成一个追加一个；请求中断时未完成模型统一标记失败；结果区分页渲染（每页 30 张）避免大量 DOM 卡顿
-- **模型缓存**：模型权重 / StandardScaler / meta 按 `(路径, mtime)` 缓存且为**有界 LRU**（权重上限 256 个，数千模型不全量常驻防 OOM），重训覆盖自动失效，缓存加载加线程锁双重检查；集成服务复用同一缓存，成员模型并行推理
-- **大批量入库**：目标日期已有记录一次查全、内存匹配后批量 insert/update + 单次 commit，避免数千次数据库往返
-- **分析页性能**（`/analysis/today`、`/data/similarity`）：历史相似度从「逐条 set 重建的 O(F×H) / O(N²) 双重循环」改为**号码位掩码 + numpy 向量化 popcount**（号码 n → bit n-1，交集即位与计数），2000+ 期历史 × 数千推断亚秒级完成，结果与原算法逐位一致；动态阈值与全量自相似结果按最新编号缓存（新批次导入自动失效）；全组合表 ID 由逐条 N 次 session 查询改为单会话元组 IN 分块批量查询；相似度标记落库走 Core `update() + case()` 批量 UPDATE（每 200 行一批，由编译器原生绑定参数，仅值变化时执行）；CPU 计算均经 `asyncio.to_thread` 不阻塞事件循环
-- **回测容错**：已有评分时直接用旧评分集成、回测后台静默刷新；首次运行自动等待回测完成；等待有 15 分钟上限（worker 未启动时明确报错而非无限轮询）
+分层约束：`routes → services → core/ORM` 单向依赖；彩种规则通过 `game_registry` 惰性导入集中管理，避免循环依赖。写操作共享 `models/`、forecast 表与 `model_score` 表，由 `queue_guard` 统一做队列深度闸门。
 
-### 🔬 复试最优方案（GA 遗传算法优化）
+详见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
 
-> 仅作为算法工程实验展示，模型输出号码**不具备任何实际价值**，严禁用于商业或决策用途。
+## 快速开始
 
-由 `fushi_service.py` + `ga_optimizer.py` 驱动，在预测入库后自动生成多档复试方案并写入 `forecast_analysis` 表：
+### 环境要求
 
-```
-AI 预测频率分数（所有号码 0~1 分）
-        ↓
-遗传算法（每档独立进化）
-  - 初始种群：70% 热号 + 30% 冷门
-  - 适应度：0.35 频率 + 0.25 区间覆盖/奇偶均衡 + 0.25 近 30 期回测命中 - 0.10 档位重合 - 0.05 金额爆炸
-  - 反向变异：20% 概率将基因替换为低频率冷门号码
-  - 精英保留 + 80 代进化
-        ↓
-按档位 C(n红, k红) × C(n蓝, k蓝) 展开全部组合注
-        ↓
-写入 forecast_analysis（含 optimization_meta GA 元信息）
-```
+- Python 3.10+（已验证 Python 3.10.20 / torch 2.5.1 / CUDA 可用）
+- MySQL 8.0、Redis 6+
+- Node.js 18+（仅前端开发需要）
 
-- **档位矩阵**：双色球 7+1 ~ 12+4 共 24 档，大乐透 6+2 ~ 11+4 共 18 档，注数/金额严格按官方复试规则。
-- **触发时机**：一键智能预测 / 批量预测 / 单模型预测完成后自动写入；analysis 页只读展示，hit-analysis 页读取命中回填。
-- **历史命中评估**：开奖号公布后自动按官方奖级规则计算奖级、固定奖金、浮动奖注数并回填。
-
-### 📊 统计分析与编号核对
-
-- **统计图表** (`GET /data/trend/{lottery_type}?periods=100`)：前段/后段号码频率、当前间隔、高频/低频号码 TOP5、和值/跨度趋势、奇偶/大小分布，前端 ECharts 多图联动
-- **编号核对** (`/hit-analysis/*`)：新批次数据导入后选择历史批次，将该批次全部推断记录与实际数据逐条核对匹配数并按规则匹配等级判定（技术吻合度验证），降序展示
-- **历史相似度分析**：推断号码与全部历史数据做 Jaccard 相似度对比，动态阈值（均值+1σ）计算相似度；**不剔除记录**，仅将 `max_similarity` / `matched_history_issue` 落库标记供展示，编号核对全部推断参与统计
-- **全组合 ID 查询**：推断号码在 `ssq_all` / `dlt_all` 全组合表中查找对应 ID
-- **历史自相似度分析**：每期数据与所有上期对比，输出分布统计（均值/中位数/TOP 10/直方图）
-
-## 📂 目录结构
-
-```
-open-lottery-ai/
-├── app/                               # 后端 (FastAPI)
-│   ├── api/routes/                     # 路由
-│   │   ├── health.py                   # 健康检查
-│   │   ├── data.py                     # 历史数据 + 统计图表 + 相似度分析
-│   │   ├── train.py                    # 训练提交 + 状态查询
-│   │   ├── predict.py                  # 推断 + 批量推断 + 回测 + 集成 + 榜单
-│   │   ├── models.py                   # 模型文件管理
-│   │   ├── analysis.py                 # 推断分析 + 相似度标记
-│   │   ├── hit_analysis.py             # 编号核对（规则匹配等级判定）
-│   │   └── agent.py                    # AI Agent 对话（超参/选模推荐）
-│   ├── core/                           # 基础设施
-│   │   ├── config.py                   # 配置管理（pydantic-settings，按 APP_ENV 选 .env）
-│   │   ├── database.py                 # 异步/同步双引擎 + 会话工厂
-│   │   ├── redis_client.py             # Redis 异步客户端
-│   │   ├── celery_app.py               # Celery 应用配置
-│   │   ├── migrations.py               # 幂等迁移（补齐列/索引/唯一约束）
-│   │   └── agent_templates.py          # Agent system/user prompt 模板
-│   ├── models/                         # SQLAlchemy ORM
-│   │   ├── ssq_history.py / dlt_history.py     # 数据集 A/B 历史数据
-│   │   ├── ssq_forecast.py / dlt_forecast.py   # 推断记录
-│   │   └── model_score.py                      # 模型回测评分
-│   ├── schemas/                        # Pydantic 请求/响应
-│   ├── services/
-│   │   ├── data_loader.py              # 数据加载 + 特征工程（全字段 + 频率 + multi-hot）
-│   │   ├── transformer_model.py        # LotteryClassifier 分类模型
-│   │   ├── trainer.py                  # 训练器 (BCE Loss + Early Stopping + 命中率 + fp16 + P1~P4)
-│   │   ├── predictor.py                # 推断器 (确定性 Top-K + 批量并行 + LRU 缓存)
-│   │   ├── backtest_service.py         # 逐期回测 + 评分写入 model_score + 困难期次/弱点号码分析
-│   │   ├── ensemble_service.py         # 回测表现加权融合 Top-K 集成推断
-│   │   ├── analysis_service.py         # 推断分析 + 动态阈值相似度标记 + 标记批量落库
-│   │   ├── fushi_service.py            # 复试最优方案：频率计算 + 档位独立 GA 优化 + 组合展开 + 落库
-│   │   ├── ga_optimizer.py             # 遗传算法核心（编码/5维适应度/交叉/变异/精英保留）
-│   │   ├── hit_analysis_service.py     # 编号核对（推断 vs 实际逐条比对 + 匹配等级）
-│   │   ├── agent_service.py            # AI Agent (DeepSeek + RAG 历史任务向量检索)
-│   │   ├── number_utils.py             # 号码提取统一工具
-│   │   └── fetch_service.py            # 数据抓取调用
-│   ├── scripts/
-│   │   ├── fetch_ssq_incremental.py    # 数据集 A 增量抓取
-│   │   ├── fetch_dlt_incremental.py    # 数据集 B 增量抓取
-│   │   ├── generate_ssq_all.py         # 生成数据集 A 全组合表
-│   │   └── generate_dlt_all.py         # 生成数据集 B 全组合表
-│   ├── tasks/training_jobs.py           # Celery 任务 (start_training / run_backtest / run_full_pipeline)
-│   └── main.py                         # 入口
-├── lottery-ui/                        # Vue3 前端
-│   └── src/views/
-│       ├── dashboard/                  # 仪表盘
-│       ├── data/                       # 数据管理 + 统计图表 (TrendAnalysis.vue) + 相似度分析
-│       ├── train/                      # 模型训练
-│       ├── predict/                    # 一键智能推断 + 回测 + 集成（推断完成后自动生成复试）
-│       ├── analysis/                   # 推断分析 + 复试方案展示
-│       └── hit-analysis/               # 编号核对（匹配明细）+ 复试命中展示
-├── models/{ssq,dlt}/                   # 训练产物（根目录，按数据集分目录）
-│   ├── {run_id}.pt                     # 模型权重 (history.json / meta.json / scaler.joblib 配套)
-│   ├── {lottery}_final.pt              # 最新 Best Model
-│   ├── {lottery}_final_meta.json       # 元信息 (model_type / input_dim / num_red / hit_rate ...)
-│   ├── {lottery}_final_scaler.joblib   # 标准化器（仅特征列）
-│   └── batch_train_results.csv         # 批量训练结果记录
-├── sql/open-lottery.sql                # 建表脚本
-├── tests/test_pure_logic.py            # 纯逻辑单元测试
-├── batch_train_seqlen.py               # 无限循环随机超参搜索脚本
-├── auto_train.bat                      # Windows 启动批量训练脚本
-├── docker-compose.yml                  # MySQL / Redis / RabbitMQ
-├── requirements.txt
-└── .env.development / .env.production
-```
-
-## 🏗 系统架构
-
-```
-Vue3 前端 ──HTTP/NDJSON──► FastAPI ──发布──► RabbitMQ ──消费──► Celery Worker
-     │                        │                                      │
-     │                        ├── MySQL (history + forecast + model_score)
-     │                        ├── Redis (Celery 结果后端 + 缓存客户端)
-     │                        └── models/ (模型文件读写)
-     │
-     └── 页面: 仪表盘 / 数据管理(统计图表) / 训练 / 推断(一键流水线) / 分析 / 编号核对
-```
-
-**数据流**：数据抓取 → MySQL → 前端提交训练参数 → Celery 异步训练 → 模型落盘 `models/` → 批量推断（概率 Top-K 号码）→ 推断结果存 `*_forecast` → 回测验证 → 表现写入 `model_score` →（反馈）训练侧 P1~P4 加权 + 集成推断 / 智能选模 → 新批次数据导入后逐条核对匹配等级
-
-**数据库双引擎**：FastAPI 请求走 `asyncmy` 异步引擎；Celery Worker 与 Agent 走 `pymysql` 同步引擎（`sync_engine`）。
-
-**幂等迁移**：启动时 `run_migrations()` 自动补齐缺失列（`is_removed` / `max_similarity` / `matched_history_issue`）与索引（含 forecast 表唯一约束建前先去重），无需手动 ALTER TABLE。
-
-**非发布日处理**：通过 `LOTTERY_HOLIDAYS` 配置（逗号分隔 ISO 日期），结果发布日计算自动跳过非发布期（最多向后查找 30 天，覆盖长假等）。
-
-## 🚀 快速开始
+### 一键启动
 
 ```bash
-# 1. 启动依赖
-docker-compose up -d
-docker exec -i lottery-mysql mysql -uroot -p123456 < sql/open-lottery.sql
-
-# 2. 配置环境变量（复制并修改）
-cp .env.development .env   # 或直接编辑 .env.development / .env.production
-# 关键项：MYSQL_* / REDIS_* / CELERY_BROKER_URL / MODEL_SAVE_DIR / DEVICE / DEEPSEEK_API_KEY
-
-# 3. 抓取数据
-python app/scripts/fetch_ssq_incremental.py
-python app/scripts/fetch_dlt_incremental.py
-
-# 4. 生成全组合表（可选，用于推断组合的全局 ID 查询；导入后需重启服务）
-python app/scripts/generate_ssq_all.py
-python app/scripts/generate_dlt_all.py
-
-# 5. 启动后端（终端1）
-conda activate pytorch
-uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
-# 启动时 run_migrations() 会自动补齐缺失列（如 forecast_analysis.optimization_meta），无需手动 ALTER。
-
-# 6. 启动 Worker（终端2）
-conda activate pytorch
-# Windows 必须用 threads 池：solo 池让训练任务占用主事件循环，会导致心跳阻塞/任务卡死
-celery -A app.core.celery_app worker --loglevel=info --pool=threads -c 1 -Q celery
-
-# 6b. 启动 Beat（终端4，可选）：启用自我进化定时调度时需要
-celery -A app.core.celery_app beat --loglevel=info
-
-# 7. 启动前端（终端3）
-cd lottery-ui && npm run dev
+python main.py all --with-ui
 ```
 
-访问：前端 http://localhost:8888 / API 文档 http://localhost:8000/docs / RabbitMQ http://localhost:15672 (guest/guest)
+同时拉起 API、Celery Worker、Celery Beat 与前端 Vite：
 
-## 🔄 批量训练脚本
+- 前端：`http://localhost:8888`
+- API 文档：`http://127.0.0.1:8010/docs`
+- 健康检查：`http://127.0.0.1:8010/health`
 
-`batch_train_seqlen.py` 无限循环随机搜索最优超参，每 30 秒提交一个训练任务：
+常用子命令：
 
-| 参数 | 随机范围 |
-|------|---------|
-| 数据集 | ssq / dlt |
-| epochs | 50 ~ 200 |
-| batch_size | 16 / 32 / 64 / 128 |
-| lr | 1e-5 ~ 1e-3（对数均匀采样） |
-| seq_len | 取数据量上限（trainer 自动确保 ≥ 500 条训练样本） |
+```bash
+python main.py init-db                    # 幂等创建 fc3d/pl3/pl5 表（拒绝含 DROP TABLE 的全量脚本）
+python main.py api                        # 仅 FastAPI
+python main.py worker                     # 仅 Celery Worker（Windows 自动使用 solo 池）
+python main.py beat                       # 仅 Celery Beat
+python main.py ui                         # 仅前端 Vite
+python main.py all --no-worker --no-beat  # 组合启动
+```
 
-- 启动时自动调用增量抓取脚本更新数据
-- 提交后不等结果，30 秒后提交下一个（失败自动重试 3 次）
-- CSV 追加记录到 `models/batch_train_results.csv`：lottery_type / epochs / batch_size / seq_len / lr / **best_val_loss** / **best_hit_rate** / best_epoch / final_hit_rate / input_dim / run_id / status
+依赖服务可用 `docker-compose up -d` 启动；首次建库执行 `python main.py init-db`（主库脚本 `sql/open-lottery.sql` 含 `DROP TABLE`，需显式 `--force-full` 才执行）。Windows 下可使用 `start.bat`（按实际路径修改 `PROJECT_DIR` 与 `PYTHON_EXE`）。
 
-Windows 双击 `auto_train.bat` 即可启动。
+## 算法体系
 
-## 🧬 自我进化闭环（自动定时）
+全系统统一命中口径为按选号数加权的期望命中率：
 
-Celery Beat 每日定时触发任务 `run_self_evolution`，在数据更新后自动跑完一轮完整进化：
+```text
+hit_total = (hit_red × red_pick + hit_blue × blue_pick) / (red_pick + blue_pick)
+```
 
-**检测新数据 → 回测打分 → 按高表现模型超参采样(P2) → 批量训练 N 个模型 → 复测 → 晋升榜单 → 集成推断入库**
+独立公平开奖下，选号型单区命中数服从超几何分布 `Hypergeometric(N=号池, K=开奖个数, n=选号个数)`，数字型总命中位数服从二项分布 `Binomial(pos, 1/10)`，红蓝区独立联合分布为边缘分布之积。所有概率均为**精确值**，不依赖蒙特卡洛或历史拟合。
 
-- 任务内含「新数据闸门」：抓取后最新批次编号未变化则跳过本轮，避免空跑。
-- 训练内部自动生效 P1（困难批次样本加权）与 P3（弱点编号 loss 加权）。
-- 非破坏性：只新增模型，不删除历史模型（磁盘清理仍走 `cleanup_old_models`，默认关闭）。
+| 层级 | 算法 / 技术 | 实现位置 | 定位 |
+|---|---|---|---|
+| 数据层 | cumsum 差分频次、5/10 期滚动统计、一阶差分、multi-hot / one-hot 编码 | `services/data_loader.py` | 因果特征构造 |
+| L0 | 均匀随机选号 | `evaluation/benchmark.py` | 护栏基准，任何模型须显著优于它 |
+| L1 | 历史频率（Dirichlet 平滑）、遗漏值、一阶马尔可夫转移 | `evaluation/benchmark.py` | 特征来源与对照策略 |
+| L2 | Transformer 多标签分类 + 等权集成 + OOS 置信下界选模 | `transformer_model.py` / `trainer.py` / `ensemble_service.py` | 仅在通过置换检验与 BH-FDR 门控时参与推荐 |
+| L3 | 预算内复式覆盖优化（精确超几何/二项 + 档位枚举） | `recommendation/coverage.py` | **默认推荐引擎** |
+| 辅助 | GA 号码池优化（锦标赛选择、精英保留）、位掩码 popcount 相似度、动态阈值、奖级判定 | `ga_optimizer.py` / `analysis_service.py` / `fushi_service.py` | 复式方案与历史分析 |
+| 门控 | 配对 bootstrap、BH-FDR、置换检验零分布、Wilson 区间 | `evaluation/significance.py` / `metrics.py` | 拒绝噪声极值 |
 
-配置项（`.env.*` 可覆盖）：
+**关键结论**：`L0` 随机基准在严格回测中的表现通常不劣于 `L1` 与 `L2`。`L3` 不承诺「预测下期号码」，而是在给定注数预算下精确匹配目标奖级；当门控未通过时，页面明确标注「与随机无显著差异」并回退均匀分散覆盖。
 
-| 配置项 | 默认 | 说明 |
-|--------|------|------|
-| `SELF_EVOLVE_ENABLED` | `true` | 是否注册 Beat 定时任务 |
-| `SELF_EVOLVE_N_MODELS` | `15` | 每轮训练模型数（建议 10-20） |
-| `SELF_EVOLVE_HOUR` / `SELF_EVOLVE_MINUTE` | `9` / `30` | 每日触发时刻（本地时区） |
+完整的数学公式、网络结构、训练策略、回测协议与参数表见 [docs/ALGORITHMS.md](docs/ALGORITHMS.md)。
 
-- **定时**：需单独启动 Beat 进程（见启动步骤 6b）。
-- **手动补跑**：`POST /train/evolve`，body `{"lottery_type":"ssq","n_models":2,"force":true}`，返回 `task_id`，可用 `/train/status/{task_id}` 查询进度。
+## 目录结构
 
-> 提示：单轮训练 N 个模型耗时较长，worker 并发为 1 时按顺序执行；建议先用较小的 `SELF_EVOLVE_N_MODELS` 验证效果。
+```text
+open-lottery-ai/
+├── main.py                           # 一键启动入口（api/worker/beat/ui/init-db）
+├── batch_train_seqlen.py             # 随机超参训练提交脚本（受队列闸门保护）
+├── docker-compose.yml                # MySQL / Redis 可选编排
+├── requirements.txt
+├── docs/                             # 标准技术文档
+│   ├── ARCHITECTURE.md               # 系统架构、数据流、并发与部署
+│   ├── ALGORITHMS.md                 # 算法与数学原理
+│   └── API.md                        # 完整 API 参考
+├── sql/                              # 建表与增量 DDL
+├── tests/test_evaluation.py          # 不依赖 DB 的数学与门控单元测试
+├── app/
+│   ├── main.py                       # FastAPI 应用与路由注册、生命周期
+│   ├── api/routes/                   # health/data/train/predict/models/analysis/hit_analysis/evaluation/agent
+│   ├── core/                         # config/database/redis_client/celery_app/queue_guard/migrations
+│   ├── models/                       # SQLAlchemy ORM（历史、预测、评分、命中分析）
+│   ├── schemas/                      # Pydantic 请求/响应模型
+│   ├── services/
+│   │   ├── game_registry.py          # 五彩种规则注册与惰性导入
+│   │   ├── data_loader.py            # 数据加载与因果特征工程
+│   │   ├── transformer_model.py      # LotteryClassifier / DigitClassifier
+│   │   ├── trainer.py                # 训练器（AMP、显存规划、梯度检查点、早停）
+│   │   ├── predictor.py              # 单模型/批量/流式推断与有界 LRU 缓存
+│   │   ├── backtest_service.py       # 逐期回测、评分写库、孤儿记录清理
+│   │   ├── ensemble_service.py       # OOS 置信下界选模 + 等权集成
+│   │   ├── evaluation/               # metrics/significance/walk_forward/benchmark
+│   │   ├── recommendation/coverage.py# 预算内覆盖优化推荐
+│   │   ├── scheduled_predict_service.py
+│   │   ├── fushi_service.py / ga_optimizer.py
+│   │   ├── analysis_service.py / hit_analysis_service.py
+│   │   └── agent_service.py
+│   ├── scripts/                      # 增量抓取与全组合表生成
+│   └── tasks/                        # training_jobs / evolution_jobs
+├── lottery-ui/                       # Vue 3 前端（详见 lottery-ui/README.md）
+│   └── src/views/                    # dashboard/data/training/predict/analysis/hit-analysis/evaluation
+└── models/{ssq,dlt,fc3d,pl3,pl5}/    # 训练产物（.pt / _meta.json / _scaler.joblib / _history.json）
+```
 
-## 🗑 模型磁盘清理
+## API 概览
 
-`cleanup_old_models()` 按需清理模型三件套（`.pt` / `_scaler.joblib` / `_meta.json`），保留策略：
-- **本期模型全部保留**：训练时间戳 ≥ 最近一期结果发布日 00:00 的模型
-- **最近 N 个模型**：`MODEL_KEEP_LATEST`（默认 80）
-- **回测榜单 Top M**：`MODEL_KEEP_TOP_SCORED`（默认 20）
-- **P4 自适应淘汰**：`low_score_threshold > 0` 时，已回测且 `hit_total` 低于阈值的模型优先删除（Top 榜单不受影响）
-- 所有 `*_final` 版本始终保留；`model_score` 表评分记录不受清理影响
+完整交互式文档见 `http://127.0.0.1:8010/docs`，逐接口参数与返回见 [docs/API.md](docs/API.md)。
 
-## 📦 训练产物
+| 模块 | 路由 | 说明 |
+|---|---|---|
+| 健康 | `GET /health` | 服务与数据库连通性 |
+| 数据 | `GET /data/list/{lottery_type}`、`/data/latest/{lottery_type}`、`/data/trend/{lottery_type}`、`/data/similarity/{lottery_type}` | 历史数据、趋势统计、相似度分析 |
+| 训练 | `POST /train/start`、`/train/evolve`；`GET /train/queue/status`、`/train/recommended-params`、`/train/status/{task_id}` | 提交训练/进化、队列深度、参数推荐与任务状态 |
+| 预测 | `POST /predict/`、`/predict/batch/{lottery_type}`、`/predict/batch-stream/{lottery_type}`、`/predict/ensemble/{lottery_type}`、`/predict/backtest/{lottery_type}`、`/predict/scheduled/{lottery_type}`；`GET /predict/leaderboard/{lottery_type}`、`/predict/scheduled/status` | 单模型/批量/流式/集成/回测/定时预测与榜单 |
+| 评估 | `GET /evaluation/baseline/{lottery_type}`、`/evaluation/model-quality/{lottery_type}`；`POST /evaluation/benchmark/{lottery_type}`、`/evaluation/recommend/{lottery_type}` | 精确基线、模型门控、算法对照、预算推荐 |
+| 分析 | `/analysis/*`、`/hit-analysis/*` | 预测分析、复式方案、开奖核对与命中聚合 |
+| 模型 | `GET /models/list`、`/models/download/{model_name}` | 模型文件列表与下载 |
+| Agent | `/agent/*` | 超参/选模推荐与对话 |
 
-每次训练生成 `{run_id}` 前缀的四件套：
+> 训练/进化任务走 `celery` 队列，受 `TRAIN_QUEUE_MAX`（默认 100）闸门保护；回测任务走独立 `backtest` 队列，受 `BACKTEST_QUEUE_MAX`（默认 20）保护，不会被训练积压阻断。超限时返回 HTTP 429。
 
-| 文件 | 内容 |
-|------|------|
-| `{run_id}.pt` | 模型权重（Best Model，按验证命中率选择） |
-| `{run_id}_scaler.joblib` | StandardScaler（仅特征列） |
-| `{run_id}_history.json` | train_loss / val_loss / lr / hit_rate 曲线 |
-| `{run_id}_meta.json` | model_type / 超参 / best_epoch / best_val_loss / best_hit_rate / input_dim / num_red / num_blue / pred_seq_len |
+## 配置说明
 
-推断时自动读取 `{lottery}_final_meta.json`，若 `model_type == "classifier"` 则重建 `LotteryClassifier` 并用概率分布 Top-K 输出号码。
-
-## 🔌 API 概览
-
-| 路由 | 方法 | 说明 |
-|------|------|------|
-| `/health` | GET | 健康检查 |
-| `/data/{lottery_type}` | GET | 历史编号数据（分页） |
-| `/data/{lottery_type}/latest` | GET | 最新一期数据 |
-| `/data/trend/{lottery_type}` | GET | 统计图表（频率/间隔/高频低频/和值跨度/奇偶大小，`periods` 30~500） |
-| `/data/similarity/{lottery_type}` | GET | 历史自相似度分析（全量/可选批次数量） |
-| `/train/start` | POST | 提交训练任务（Celery 异步） |
-| `/train/evolve` | POST | 手动触发一轮自我进化闭环（Celery 异步） |
-| `/train/status/{task_id}` | GET | 查询训练/回测任务状态 |
-| `/predict/` | POST | 单模型推断 |
-| `/predict/batch/{lottery_type}` | POST | 批量并行推断（多模型一次请求，线程池并行推理） |
-| `/predict/batch-stream/{lottery_type}` | POST | 批量推断流式版（NDJSON 逐行推送单模型进度，前端实时进度条） |
-| `/predict/backtest/{lottery_type}` | POST | 触发回测（Celery 异步，评分写 model_score） |
-| `/predict/leaderboard/{lottery_type}` | GET | 模型回测得分榜单 |
-| `/predict/ensemble/{lottery_type}` | POST | 集成推断（回测表现加权 Top-5 融合） |
-| `/analysis/today` | GET | 推断分析（含相似度标记 + all 表 ID） |
-| `/analysis/fushi/list` | GET | 复试方案列表（全部档位，按预测日期倒序） |
-| `/analysis/fushi/evaluate` | POST | 对历史开奖后的复试方案批量评估命中与奖金 |
-| `/hit-analysis/draws` | GET | 可做核对的历史批次列表（须有对标推断） |
-| `/hit-analysis/detail` | GET | 单批次推断逐条匹配明细 + 匹配等级判定 |
-| `/models/list` | GET | 模型文件列表（`current_period=true` 时仅返回最近一期结果发布后训练的本期模型） |
-| `/agent/recommend-models/{lottery_type}` | GET | Agent 按回测表现智能推荐模型 |
-| `/agent/recommend-hyperparams` | POST | Agent 推荐训练超参 |
-
-## 🗄 数据模型
-
-| 表 | 用途 | 关键字段 / 约束 |
-|----|------|----------------|
-| `ssq_history` / `dlt_history` | 历史结果数据（含预计算统计字段） | 编号唯一索引；号码列 + 和值/跨度/奇偶/大小/模3/连号等统计列 |
-| `ssq_forecast` / `dlt_forecast` | 推断记录 | 唯一约束 `(forecast_date, model_version)`；`quality_score` / `is_removed` / `max_similarity` / `matched_history_issue` |
-| `model_score` | 模型回测命中率（技术吻合度） | 唯一约束 `(lottery_type, model_name)`；复合索引 `(lottery_type, hit_total)` 支撑榜单查询 |
-| `forecast_analysis` | 复试方案分析 | 唯一约束 `(lottery_type, forecast_date, pattern)`；JSON 字段 `red_pool` / `blue_pool` / `combo_detail` / `optimization_meta`；命中回填 `is_history_hit` / `prize_level` / `prize_amount` / `prize_detail` / `float_prize_count` |
-| `ssq_all` / `dlt_all` | 全组合映射表（号码组合 → id） | 静态表，由 `generate_*_all.py` 离线生成，带进程内 LRU 缓存 |
-
-## ⚙️ 配置项与环境变量
-
-环境变量按 `APP_ENV` 选择 `.env.development` / `.env.production`（默认 development）：
+按 `APP_ENV` 读取 `.env.development` / `.env.production`（默认 development），字段定义见 `app/core/config.py`。
 
 | 变量 | 说明 |
-|------|------|
+|---|---|
 | `MYSQL_HOST/PORT/USER/PASSWORD/DATABASE` | MySQL 连接 |
 | `REDIS_HOST/PORT/PASSWORD/DB` | Redis 连接 |
-| `CELERY_BROKER_URL` | Celery broker（默认 RabbitMQ `amqp://guest:guest@localhost:5672//`） |
-| `CELERY_RESULT_BACKEND` | 结果后端（默认 Redis） |
-| `MODEL_SAVE_DIR` | 模型文件保存目录 |
-| `DEVICE` | 训练设备 `cuda` / `cpu` |
-| `FETCH_TIMEOUT` | 抓取脚本超时（秒，默认 120） |
-| `BACKTEST_PERIODS` | 回测滑动窗口期数（默认 30） |
-| `ENSEMBLE_TOP_K` | 集成融合取榜单前 K 个模型（默认 5） |
-| `AGENT_MODEL_TOP_K` | 智能选模返回前 K 个（默认 5） |
-| `MODEL_KEEP_LATEST` / `MODEL_KEEP_TOP_SCORED` | 磁盘清理保留数量 |
-| `LOTTERY_HOLIDAYS` | 非发布日期（逗号分隔 ISO 日期） |
-| `CORS_ORIGINS` | 允许的跨域来源 |
-| `DEEPSEEK_API_KEY` / `DEEPSEEK_BASE_URL` | Agent 大模型配置 |
-| `EMBEDDING_MODEL_NAME` / `RAG_TOP_K` / `RAG_ENABLED` | RAG 嵌入模型与检索配置（默认关闭） |
+| `CELERY_BROKER_URL` / `CELERY_RESULT_BACKEND` | Celery broker 与结果后端（默认 Redis `db=2` / `db=1`） |
+| `MODEL_SAVE_DIR` / `DEVICE` | 模型目录与训练设备（`cuda` / `cpu`） |
+| `GPU_MEMORY_FRACTION` / `CPU_THREADS_LIMIT` | GPU 显存上限（默认 0.95）与 CPU 线程上限 |
+| `TRAIN_QUEUE_MAX` / `BACKTEST_QUEUE_MAX` / `TRAIN_QUEUE_CHECK_ENABLED` | 训练队列上限（100）、回测独立队列上限（20）与闸门开关 |
+| `BACKTEST_PERIODS` / `BACKTEST_MAX_MODELS` / `MODEL_KEEP_LATEST` / `MODEL_KEEP_TOP_SCORED` | 回测窗口、回测收口与磁盘清理策略 |
+| `ENSEMBLE_TOP_K` / `AGENT_MODEL_TOP_K` | 集成与智能选模成员数 |
+| `SELF_EVOLVE_*` | Beat 每日自我进化任务配置（错峰触发） |
+| `SCHEDULED_PREDICT_*` | API 内嵌停售前定时预测计划与开关 |
+| `LOTTERY_HOLIDAYS` | 休市日期（逗号分隔 ISO 日期） |
+| `CORS_ORIGINS` | 跨域允许来源 |
+| `DEEPSEEK_API_KEY` / `DEEPSEEK_BASE_URL` / `EMBEDDING_MODEL_NAME` / `RAG_ENABLED` | Agent 与本地 RAG 配置 |
 
-## 🤖 AI Agent 机制
+## 训练与调度
 
-- **超参推荐**：调用 DeepSeek LLM（system prompt 限定输出 JSON），失败或 key 无效时**熔断**并回退本地经验超参（epochs=200, bs=128, seq=50, lr=5e-5）
-- **RAG 检索**（`RAG_ENABLED=true` 时启用）：用 `SentenceTransformer(all-MiniLM-L6-v2)` 对历史训练任务批量编码，按余弦相似度取 Top-K 相似任务作为 LLM 上下文（首次加载约 10s）
-- **模型推荐**：优先按 `model_score.hit_total` 取 Top-K（自我学习反馈），无评分时回退到推断质量评分排序
-- 嵌入模型强制离线模式（`HF_HUB_OFFLINE=1`），未缓存时不联网
+### 批量训练提交
 
-## 📖 自我学习闭环使用
+```bash
+python batch_train_seqlen.py
+```
 
-1. **批量训练**：运行 `batch_train_seqlen.py`，持续产出不同超参的模型
-2. **一键智能推断**：推断页点「🚀 一键智能推断」（**仅作算法效果展示，严禁用于商业或决策用途**），自动完成：
-   - 后台提交回测（Celery 异步评分，不阻塞）
-   - Agent 智能选模 → 批量并行推断（百量级模型秒级）
-   - 按回测表现加权融合 Top-5 生成推断号码（首次运行自动等回测出分）
-   - 单步操作（Agent 选模 / 单模型推断 / 集成 / 回测 / 清选）收在「更多操作」下拉中
-3. **统计图表**：数据管理页「📈 走势图」Tab，查看频率/间隔/和值跨度分布
-4. **编号核对**：新批次数据导入后在「吻合度分析」页选择历史批次，逐条核对模型输出与实际数据的吻合度与规则匹配等级
+随机采样彩种、epochs、batch_size、学习率、seq_len 与方向（forward/backward），按 `BATCH_ROUND_DELAY` 间隔提交，记录追加到 `models/batch_train_results.csv`。提交前与 API 共用 `app/core/queue_guard.check_queue_capacity()`，达到 `TRAIN_QUEUE_MAX` 时跳过本轮。
 
-> 回测样本量随数据积累动态增长，榜单自适应更新——这是"自我学习"的核心：模型吻合度反馈驱动模型选择。
->
-> 注意：回测/训练是 Celery 异步任务，必须启动 Worker（`celery -A app.core.celery_app worker --pool=threads`），否则任务一直 pending，集成会因无评分等待至超时。
+### 定时调度
 
----
+项目存在三类调度入口，共享 `models/`、forecast 表与 `model_score` 表：
 
-## 📄 许可证
+1. **Celery Beat**（`app/core/celery_app.py`）：按 `SELF_EVOLVE_*` 每日错峰触发 `run_self_evolution`
+2. **API 内嵌定时预测**（`app/services/scheduled_predict_service.py`）：按彩种停售前时间触发批量预测
+3. **批量训练脚本**（`batch_train_seqlen.py`）：持续提交随机训练任务
 
-本项目采用 [MIT](LICENSE) 许可证，详情见 LICENSE 文件。
+多副本部署时需收敛为单一编排入口或配合 `queue_guard.acquire_lock()` 做互斥。
+
+## 测试
+
+```bash
+python -m unittest discover -s tests -v
+python -m compileall -q app tests main.py batch_train_seqlen.py
+cd lottery-ui && npm run build
+```
+
+`tests/test_evaluation.py` 覆盖五彩种精确基线、联合分布归一化、超几何概率、预算约束、BH-FDR、配对 bootstrap、置换检验与隔离窗口，不依赖 MySQL/Torch；其中包含「纯随机序列上无任何策略通过门控」的防假阳性测试。
+
+## 文档索引
+
+| 文档 | 内容 |
+|---|---|
+| [docs/ALGORITHMS.md](docs/ALGORITHMS.md) | 特征工程、模型结构、训练优化、回测协议、显著性检验、推荐与 GA 算法的完整数学与实现说明 |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 分层架构、模块边界、数据流、缓存与并发、存储模型、调度与部署 |
+| [docs/API.md](docs/API.md) | 全部 HTTP 接口、请求参数、响应结构与错误码 |
+| [lottery-ui/README.md](lottery-ui/README.md) | 前端启动、页面路由、目录结构与算法展示对应关系 |
+
+## 已知限制
+
+- 公平独立开奖下无法预测未来结果；推荐引擎的价值是精确匹配预算与目标奖级、并避免将噪声当作信号。
+- 三套调度源并存、无全局互斥锁；大规模部署前需收敛调度。
+- GA 复式优化与 P3 弱点号码阈值仍有历史实现局限，正在按精确概率与动态阈值方向改造。
+- 接口无鉴权，仅限内网或本地学习环境使用；`mysql_url` 未对密码做 URL 编码。
+- `migrations.py` 当前仅覆盖 ssq/dlt，新增彩种需执行 `python main.py init-db`。
+
+## 许可证与贡献
+
+本项目采用 [MIT](LICENSE) 许可证。欢迎 Issue 与 Pull Request，提交信息遵循 [Conventional Commits](https://www.conventionalcommits.org/)；Python 遵循 PEP 8，Vue 遵循官方风格指南，新增 ORM 字段需同步 `app/core/migrations.py` 与对应 SQL 脚本。
 
 Copyright (c) 2026 [ai-zxl](https://gitee.com/ai-zxl)
 
----
+## 演示图
 
-## 🤝 贡献指南
+以下为各功能页面实机运行截图（不含首页，顺序与顶部导航一致），每行展示两张：
 
-欢迎 Issue 和 Pull Request！请按以下流程参与贡献：
+| 数据管理 | 模型训练 |
+| :---: | :---: |
+| <img src="https://openunknown-1419463292.cos.ap-chengdu.myqcloud.com/upload/2026/12/31/0560023596834a9bbb772e0fd2538c7d.png" alt="数据管理" width="100%" /> | <img src="https://openunknown-1419463292.cos.ap-chengdu.myqcloud.com/upload/2026/12/31/bcefb5a57212478198622170c162411d.png" alt="模型训练" width="100%" /> |
 
-1. **Fork** 本仓库
-2. 创建特性分支：`git checkout -b feature/your-feature`
-3. 提交更改：`git commit -m 'feat: add your feature'`（遵循 [Conventional Commits](https://www.conventionalcommits.org/) 规范）
-4. 推送分支：`git push origin feature/your-feature`
-5. 提交 **Pull Request**
+| 预测结果 | 预测分析 |
+| :---: | :---: |
+| <img src="https://openunknown-1419463292.cos.ap-chengdu.myqcloud.com/upload/2026/12/31/774881f2c5124d20beb36cfb3c05030a.png" alt="预测结果" width="100%" /> | <img src="https://openunknown-1419463292.cos.ap-chengdu.myqcloud.com/upload/2026/12/31/2089df6e5ee84ad5b508edf9ddd52846.png" alt="预测分析" width="100%" /> |
 
-### 代码规范
-
-- **Python**：遵循 [PEP 8](https://peps.python.org/pep-0008/)，类型注解使用 `typing`
-- **Vue / JavaScript**：遵循 [Vue.js 风格指南](https://vuejs.org/style-guide/)
-- **SQL / ORM**：字段命名统一使用蛇形命名，新增列必须同步 `app/core/migrations.py` 与 `sql/open-lottery.sql`
-- **提交信息**：格式 `<type>(<scope>): <subject>`，常见 type 包括 `feat`、`fix`、`docs`、`refactor`、`test`
-
----
-
-## 📮 联系方式
+| 算法评估 | 历史数据分析 |
+| :---: | :---: |
+| <img src="https://openunknown-1419463292.cos.ap-chengdu.myqcloud.com/upload/2026/12/31/115652d2f58f4365ad636fa7d4bdd43d.png" alt="算法评估" width="100%" /> | <img src="https://openunknown-1419463292.cos.ap-chengdu.myqcloud.com/upload/2026/12/31/46185df2197547ca80f32c821040a32c.png" alt="历史数据分析" width="100%" /> |

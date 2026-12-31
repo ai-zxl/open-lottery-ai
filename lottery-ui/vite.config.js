@@ -11,10 +11,11 @@ export default defineConfig({
     }
   },
   server: {
+    host: true,      // 同时监听 IPv4/IPv6，避免 127.0.0.1:8888 被拒
     port: 8888,
     proxy: {
       '/api': {
-        target: 'http://localhost:8000',
+        target: 'http://localhost:8010',
         changeOrigin: true,
         rewrite: (path) => path.replace(/^\/api/, '')
       }

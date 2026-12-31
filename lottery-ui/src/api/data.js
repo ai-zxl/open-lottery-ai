@@ -57,6 +57,32 @@ export function getLatestDLT() {
 }
 
 /**
+ * 通用历史数据查询（支持全部彩种：ssq/dlt/fc3d/pl3/pl5）
+ * @param {string} lotteryType - 彩种代码
+ * @param {Object} params - { limit, offset }
+ * @returns {Promise} 返回 { items, total }
+ */
+export function listHistoryData(lotteryType, params = {}) {
+  return request({
+    url: `/data/list/${lotteryType}`,
+    method: 'get',
+    params
+  })
+}
+
+/**
+ * 通用最新一期查询（支持全部彩种）
+ * @param {string} lotteryType - 彩种代码
+ * @returns {Promise} 返回最新一条记录
+ */
+export function getLatestData(lotteryType) {
+  return request({
+    url: `/data/latest/${lotteryType}`,
+    method: 'get'
+  })
+}
+
+/**
  * 历史开奖自相似度分析
  * @param {string} lotteryType - 彩种：ssq 或 dlt
  * @param {number} limit - 参与分析的最近 N 期（默认 500）

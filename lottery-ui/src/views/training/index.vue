@@ -24,8 +24,9 @@
       <el-form label-width="120px" label-position="top" class="train-form">
         <el-form-item label="彩种">
           <el-radio-group v-model="lotteryType" @change="onLotteryChange">
-            <el-radio value="ssq">双色球</el-radio>
-            <el-radio value="dlt">大乐透</el-radio>
+            <el-radio v-for="game in GAME_LIST" :key="game.code" :value="game.code">
+              {{ game.icon }} {{ game.name }}
+            </el-radio>
           </el-radio-group>
         </el-form-item>
 
@@ -94,7 +95,8 @@
 import {computed, onMounted, onUnmounted, ref} from 'vue'
 import {useTrainingStore} from '@/store'
 import {ElMessage} from 'element-plus'
-import {listDLTData, listSSQData} from '@/api/data'
+import {listHistoryData} from '@/api/data'
+import {GAME_LIST} from '@/config/games'
 
 const trainingStore = useTrainingStore()
 
@@ -110,7 +112,7 @@ const totalCount = ref(0)
 const seqLenMax = ref(3000)
 
 const helpData = [
-  { param: '彩种', desc: '选择要训练的彩票类型', range: '双色球 / 大乐透', recommend: '按需选择' },
+  { param: '彩种', desc: '选择要训练的彩种', range: '双色球/大乐透/福彩3D/排列三/排列五', recommend: '按需选择' },
   { param: '训练轮数', desc: '训练迭代轮数，越大模型越收敛', range: '1 - 500', recommend: '200 - 300' },
   { param: '批次大小', desc: '每次迭代使用的样本数', range: '1 - 256', recommend: '64 - 128' },
   { param: '序列长度', desc: '使用多少期历史数据预测下一期', range: `10 - ${seqLenMax.value}`, recommend: '30 - 50' },
@@ -120,9 +122,7 @@ const helpData = [
 
 const fetchTotalCount = async () => {
   try {
-    const res = lotteryType.value === 'ssq'
-      ? await listSSQData({ limit: 1 })
-      : await listDLTData({ limit: 1 })
+    const res = await listHistoryData(lotteryType.value, { limit: 1 })
     const total = res.total || 0
     totalCount.value = total
     // 序列长度上限 = 数据总量（长序列由后端 Flash 注意力 + 梯度检查点 + 梯度累积支撑）

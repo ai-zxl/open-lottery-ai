@@ -1,100 +1,28 @@
 <template>
   <div class="data-container">
     <el-tabs v-model="activeTab">
-      <!-- 双色球 Tab -->
+      <!-- 双色球 Tab：完整统计字段 -->
       <el-tab-pane label="双色球" name="ssq">
-        <el-table :data="ssqData" border stripe style="width: 100%; overflow-x: auto">
-          <el-table-column prop="issue_num" label="期号" width="120" />
-          <el-table-column prop="draw_date" label="日期" width="120" />
-          <el-table-column label="红球" min-width="200">
-            <template #default="{ row }">
-              <el-tag
-                v-for="i in 6"
-                :key="i"
-                size="small"
-                style="margin:2px"
-              >
-                {{ row[`red_${['one','two','three','four','five','six'][i-1]}`] }}
-              </el-tag>
-            </template>
-          </el-table-column>
-          <el-table-column label="蓝球" width="100">
-            <template #default="{ row }">
-              <el-tag type="danger" size="small">{{ row.blue_one }}</el-tag>
-            </template>
-          </el-table-column>
-          <el-table-column prop="red_summation" label="和值" width="80" />
-          <el-table-column prop="red_span" label="跨度" width="80" />
-        </el-table>
-
-        <!-- 分页组件 -->
-        <div class="pagination-wrapper">
-          <el-pagination
-            v-model:current-page="page"
-            v-model:page-size="pageSize"
-            :total="total"
-            @current-change="loadSSQ"
-            :layout="isMobile ? 'prev, pager, next' : 'prev, pager, next, total'"
-            size="small"
-            class="mobile-pagination"
-          />
-        </div>
+        <HistoryTable game="ssq" />
       </el-tab-pane>
 
-      <!-- 大乐透 Tab -->
+      <!-- 大乐透 Tab：完整统计字段 -->
       <el-tab-pane label="大乐透" name="dlt">
-        <el-table :data="dltData" border stripe style="width: 100%; overflow-x: auto">
-          <el-table-column prop="issue_num" label="期号" width="120" />
-          <el-table-column prop="draw_date" label="日期" width="120" />
-          <el-table-column label="前区" min-width="180">
-            <template #default="{ row }">
-              <el-tag
-                v-for="i in 5"
-                :key="i"
-                size="small"
-                style="margin:2px"
-              >
-                {{ row[`front_${['one','two','three','four','five'][i-1]}`] }}
-              </el-tag>
-            </template>
-          </el-table-column>
-          <el-table-column label="后区" width="120">
-            <template #default="{ row }">
-              <el-tag
-                v-for="i in 2"
-                :key="i"
-                size="small"
-                type="warning"
-                style="margin:2px"
-              >
-                {{ row[`back_${['one','two'][i-1]}`] }}
-              </el-tag>
-            </template>
-          </el-table-column>
-          <el-table-column prop="front_summation" label="和值" width="80" />
-          <el-table-column prop="front_span" label="跨度" width="80" />
-        </el-table>
+        <HistoryTable game="dlt" />
+      </el-tab-pane>
 
-        <!-- 分页组件 -->
-        <div class="pagination-wrapper">
-          <el-pagination
-            v-model:current-page="dltPage"
-            v-model:page-size="dltPageSize"
-            :total="dltTotal"
-            @current-change="loadDLT"
-            :layout="isMobile ? 'prev, pager, next' : 'prev, pager, next, total'"
-            size="small"
-            class="mobile-pagination"
-          />
-        </div>
+      <!-- 数字彩 Tab（福彩3D / 排列三 / 排列五）：完整统计字段 -->
+      <el-tab-pane label="数字彩" name="digit">
+        <HistoryTable game="fc3d" digit-switch />
       </el-tab-pane>
 
       <!-- 相似度分析 Tab -->
       <el-tab-pane label="🔬 相似度分析" name="similarity">
         <div class="sim-toolbar">
           <el-radio-group v-model="simLottery" size="default" @change="onSimLotteryChange">
-            <el-radio-button value="ssq">🟥 双色球</el-radio-button>
-            <el-radio-button value="dlt">🟧 大乐透</el-radio-button>
+            <el-radio-button v-for="game in GAME_LIST" :key="game.code" :value="game.code">
+              {{ game.icon }} {{ game.name }}
+            </el-radio-button>
           </el-radio-group>
           <el-select v-model="simLimit" size="default" style="width:200px;">
             <el-option :value="0" :label="`全部（${simTotalMap[simLottery] || '...'} 期）`" />
@@ -162,17 +90,17 @@
               <el-table-column type="index" label="#" width="50" />
               <el-table-column prop="issue_num" label="期号" width="110" />
               <el-table-column prop="draw_date" label="日期" width="110" />
-              <el-table-column label="红球" min-width="220">
+              <el-table-column :label="simRedLabel" min-width="220">
                 <template #default="{ row }">
-                  <span v-for="r in row.red" :key="r" class="sim-ball ball-red">{{ String(r).padStart(2,'0') }}</span>
+                  <span v-for="(r, i) in row.red" :key="i" class="sim-ball ball-red">{{ fmtSimBall(r) }}</span>
                 </template>
               </el-table-column>
-              <el-table-column label="蓝球" width="120">
+              <el-table-column v-if="simHasBlue" :label="simBlueLabel" width="120">
                 <template #default="{ row }">
                   <template v-if="Array.isArray(row.blue)">
-                    <span v-for="b in row.blue" :key="b" class="sim-ball ball-blue">{{ String(b).padStart(2,'0') }}</span>
+                    <span v-for="(b, i) in row.blue" :key="i" class="sim-ball ball-blue">{{ fmtSimBall(b) }}</span>
                   </template>
-                  <span v-else class="sim-ball ball-blue">{{ String(row.blue).padStart(2,'0') }}</span>
+                  <span v-else class="sim-ball ball-blue">{{ fmtSimBall(row.blue) }}</span>
                 </template>
               </el-table-column>
               <el-table-column prop="max_similarity" label="最大相似度" width="140">
@@ -199,17 +127,17 @@
             >
               <el-table-column prop="issue_num" label="期号" width="110" />
               <el-table-column prop="draw_date" label="日期" width="110" />
-              <el-table-column label="红球" min-width="220">
+              <el-table-column :label="simRedLabel" min-width="220">
                 <template #default="{ row }">
-                  <span v-for="r in row.red" :key="r" class="sim-ball ball-red">{{ String(r).padStart(2,'0') }}</span>
+                  <span v-for="(r, i) in row.red" :key="i" class="sim-ball ball-red">{{ fmtSimBall(r) }}</span>
                 </template>
               </el-table-column>
-              <el-table-column label="蓝球" width="120">
+              <el-table-column v-if="simHasBlue" :label="simBlueLabel" width="120">
                 <template #default="{ row }">
                   <template v-if="Array.isArray(row.blue)">
-                    <span v-for="b in row.blue" :key="b" class="sim-ball ball-blue">{{ String(b).padStart(2,'0') }}</span>
+                    <span v-for="(b, i) in row.blue" :key="i" class="sim-ball ball-blue">{{ fmtSimBall(b) }}</span>
                   </template>
-                  <span v-else class="sim-ball ball-blue">{{ String(row.blue).padStart(2,'0') }}</span>
+                  <span v-else class="sim-ball ball-blue">{{ fmtSimBall(row.blue) }}</span>
                 </template>
               </el-table-column>
               <el-table-column prop="max_similarity" label="最大相似度" width="140">
@@ -251,34 +179,21 @@
 </template>
 
 <script setup>
-import { computed, onMounted, ref, watch } from 'vue'
-import { useWindowSize } from '@vueuse/core'
+import { computed, ref, watch } from 'vue'
 import { Loading, Refresh } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
-import { listDLTData, listSSQData, getHistorySimilarity } from '@/api/data'
+import { listDLTData, listSSQData, listHistoryData, getHistorySimilarity } from '@/api/data'
+import { GAME_LIST, blueLabel, hasBlue, isDigit, redLabel } from '@/config/games'
+import HistoryTable from './HistoryTable.vue'
 import TrendAnalysis from './TrendAnalysis.vue'
 
-// ---------- 响应式窗口判断 ----------
-const { width } = useWindowSize()
-const isMobile = computed(() => width.value < 768)
-
-// ---------- 双色球状态 ----------
+// ---------- 页面标签 ----------
 const activeTab = ref('ssq')
-const ssqData = ref([])
-const page = ref(1)
-const pageSize = ref(20)
-const total = ref(0)
-
-// ---------- 大乐透状态 ----------
-const dltData = ref([])
-const dltPage = ref(1)
-const dltPageSize = ref(20)
-const dltTotal = ref(0)
 
 // ---------- 相似度分析状态 ----------
 const simLottery = ref('ssq')
 const simLimit = ref(0)           // 0 = 全部
-const simTotalMap = ref({ ssq: null, dlt: null })  // 各彩种总期数
+const simTotalMap = ref({ ssq: null, dlt: null, fc3d: null, pl3: null, pl5: null })  // 各彩种总期数
 const simLoading = ref(false)
 const simData = ref(null)
 const simPage = ref(1)
@@ -289,31 +204,13 @@ const simLimitLabel = computed(() => {
   return `${simLimit.value} 期`
 })
 
-// ---------- 加载函数 ----------
-const loadSSQ = async () => {
-  try {
-    const res = await listSSQData({
-      limit: pageSize.value,
-      offset: (page.value - 1) * pageSize.value
-    })
-    ssqData.value = res.items || []
-    total.value = res.total || 0
-  } catch (e) {
-    console.error('加载双色球失败:', e)
-  }
-}
-
-const loadDLT = async () => {
-  try {
-    const res = await listDLTData({
-      limit: dltPageSize.value,
-      offset: (dltPage.value - 1) * dltPageSize.value
-    })
-    dltData.value = res.items || []
-    dltTotal.value = res.total || 0
-  } catch (e) {
-    console.error('加载大乐透失败:', e)
-  }
+// 相似度列表的段名列与号码展示（数字型没有后段）
+const simRedLabel = computed(() => redLabel(simLottery.value))
+const simBlueLabel = computed(() => blueLabel(simLottery.value))
+const simHasBlue = computed(() => hasBlue(simLottery.value))
+const fmtSimBall = (n) => {
+  if (n === null || n === undefined || n === '') return '-'
+  return isDigit(simLottery.value) ? String(n) : String(n).padStart(2, '0')
 }
 
 // ---------- 相似度分析 ----------
@@ -322,8 +219,15 @@ const onSimLotteryChange = async () => {
   // 获取该彩种总期数
   if (simTotalMap.value[simLottery.value] == null) {
     try {
-      const api = simLottery.value === 'ssq' ? listSSQData : listDLTData
-      const res = await api({ limit: 1, offset: 0 })
+      // 双色球/大乐透走专用接口，其余彩种走通用接口
+      let res
+      if (simLottery.value === 'ssq') {
+        res = await listSSQData({ limit: 1, offset: 0 })
+      } else if (simLottery.value === 'dlt') {
+        res = await listDLTData({ limit: 1, offset: 0 })
+      } else {
+        res = await listHistoryData(simLottery.value, { limit: 1, offset: 0 })
+      }
       simTotalMap.value[simLottery.value] = res.total || 0
     } catch (e) {
       simTotalMap.value[simLottery.value] = 0
@@ -381,20 +285,9 @@ const simProgressColor = (sim) => {
 
 // ---------- 切换标签自动加载 ----------
 watch(activeTab, (newTab) => {
-  if (newTab === 'dlt' && dltData.value.length === 0) {
-    loadDLT()
-  }
-  if (newTab === 'ssq' && ssqData.value.length === 0) {
-    loadSSQ()
-  }
   if (newTab === 'similarity') {
     onSimLotteryChange()
   }
-})
-
-// ---------- 生命周期 ----------
-onMounted(() => {
-  loadSSQ()
 })
 </script>
 
@@ -407,10 +300,6 @@ onMounted(() => {
   margin-top: 15px;
   display: flex;
   justify-content: center;
-}
-
-.mobile-pagination {
-  --el-pagination-button-size: 32px;
 }
 
 /* ===== 相似度分析样式 ===== */
@@ -560,9 +449,6 @@ onMounted(() => {
 @media (max-width: 768px) {
   .pagination-wrapper {
     justify-content: center;
-  }
-  .mobile-pagination {
-    --el-pagination-button-size: 40px;
   }
   .el-pagination .btn-prev,
   .el-pagination .btn-next,

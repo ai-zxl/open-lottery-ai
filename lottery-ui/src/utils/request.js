@@ -34,7 +34,9 @@ service.interceptors.response.use(
       : (detail?.message || '')
     const isTimeout = error.code === 'ECONNABORTED' || /timeout/i.test(error.message || '')
 
-    if (isTimeout) {
+    if (error.response?.status === 429) {
+      // 限流属于可恢复的局部状态，由调用方决定是否提示，避免全局消息跨页残留
+    } else if (isTimeout) {
       ElMessage.error('请求超时：数据量较大，请稍后重试，或改用流式/异步任务入口')
     } else {
       ElMessage.error(serverMsg || error.message || '网络异常')

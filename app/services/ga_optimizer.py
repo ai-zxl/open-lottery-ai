@@ -375,12 +375,7 @@ class GAOptimizer:
             pop_sorted = sorted(pop, key=lambda x: x.fitness, reverse=True)
             elites = pop_sorted[:GA_ELITE_COUNT]
 
-            # 生成新一代
-            new_pop = [Chromosome(r.red_genes[:], b.blue_genes[:])
-                       for r, b in zip(elites,
-                                       [Chromosome(red_genes=e.red_genes, blue_genes=e.blue_genes)
-                                        for e in elites])]
-            # 上一行写法啰嗦，简化：
+            # 生成新一代（精英直接复制）
             new_pop = [Chromosome(red_genes=e.red_genes[:],
                                   blue_genes=e.blue_genes[:],
                                   fitness=e.fitness) for e in elites]

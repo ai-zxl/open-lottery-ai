@@ -3,7 +3,7 @@
     <!-- ===== 开奖规则卡片 ===== -->
     <el-card class="rule-card" shadow="hover">
       <el-row :gutter="16" align="middle">
-        <el-col :xs="24" :sm="12">
+        <el-col :xs="24" :sm="8">
           <div class="rule-item">
             <span class="rule-dot ssq-dot">●</span>
             <span class="rule-name">双色球</span>
@@ -11,12 +11,20 @@
             <el-tag size="small" type="info" round>每周3期</el-tag>
           </div>
         </el-col>
-        <el-col :xs="24" :sm="12">
+        <el-col :xs="24" :sm="8">
           <div class="rule-item">
             <span class="rule-dot dlt-dot">●</span>
             <span class="rule-name">大乐透</span>
             <span class="rule-text">周一、三、六开奖</span>
             <el-tag size="small" type="info" round>每周3期</el-tag>
+          </div>
+        </el-col>
+        <el-col :xs="24" :sm="8">
+          <div class="rule-item">
+            <span class="rule-dot digit-dot">●</span>
+            <span class="rule-name">福彩3D / 排列三 / 排列五</span>
+            <span class="rule-text">每日开奖</span>
+            <el-tag size="small" type="info" round>每天1期</el-tag>
           </div>
         </el-col>
       </el-row>
@@ -42,8 +50,9 @@
       <div class="toolbar">
         <div class="toolbar-left">
           <el-radio-group v-model="lotteryType" @change="fetchData" size="default">
-            <el-radio-button value="ssq">🟥 双色球</el-radio-button>
-            <el-radio-button value="dlt">🟧 大乐透</el-radio-button>
+            <el-radio-button v-for="game in GAME_LIST" :key="game.code" :value="game.code">
+              {{ game.icon }} {{ game.name }}
+            </el-radio-button>
           </el-radio-group>
         </div>
         <div class="toolbar-right">
@@ -114,21 +123,21 @@
 
         <div class="recommend-numbers">
           <div class="number-row">
-            <span class="label">🔴 红球</span>
+            <span class="label">🔴 {{ redLabel(lotteryType) }}</span>
             <div class="number-group">
-              <span v-for="r in recommendation.red" :key="r" class="ball ball-red">
-                {{ String(r).padStart(2, '0') }}
+              <span v-for="(r, i) in recommendation.red" :key="i" class="ball ball-red">
+                {{ fmtBall(r) }}
               </span>
             </div>
           </div>
-          <div class="number-row">
-            <span class="label">🔵 蓝球</span>
+          <div v-if="hasBlue(lotteryType)" class="number-row">
+            <span class="label">🔵 {{ blueLabel(lotteryType) }}</span>
             <div class="number-group">
-              <span v-if="Array.isArray(recommendation.blue)" v-for="b in recommendation.blue" :key="b" class="ball ball-blue">
-                {{ String(b).padStart(2, '0') }}
+              <span v-if="Array.isArray(recommendation.blue)" v-for="(b, i) in recommendation.blue" :key="i" class="ball ball-blue">
+                {{ fmtBall(b) }}
               </span>
               <span v-else class="ball ball-blue">
-                {{ String(recommendation.blue).padStart(2, '0') }}
+                {{ fmtBall(recommendation.blue) }}
               </span>
             </div>
           </div>
@@ -158,12 +167,12 @@
               <div class="comb-rank">🥇 最优组合</div>
               <div class="comb-desc">基于频率 + 评分加权</div>
               <div class="comb-numbers">
-                <span class="comb-label">红球</span>
-                <span class="comb-red" v-for="r in getCombination('gold').red" :key="r">{{ String(r).padStart(2, '0') }}</span>
+                <span class="comb-label">{{ redLabel(lotteryType) }}</span>
+                <span class="comb-red" v-for="(r, i) in getCombination('gold').red" :key="i">{{ fmtBall(r) }}</span>
               </div>
-              <div class="comb-numbers">
-                <span class="comb-label">蓝球</span>
-                <span class="comb-blue" v-for="b in getCombination('gold').blue" :key="b">{{ String(b).padStart(2, '0') }}</span>
+              <div v-if="hasBlue(lotteryType)" class="comb-numbers">
+                <span class="comb-label">{{ blueLabel(lotteryType) }}</span>
+                <span class="comb-blue" v-for="(b, i) in getCombination('gold').blue" :key="i">{{ fmtBall(b) }}</span>
               </div>
               <div class="comb-confidence">置信度：{{ (recommendation?.confidence || 0) * 100 }}%</div>
             </div>
@@ -173,12 +182,12 @@
               <div class="comb-rank">🥈 高评分模型</div>
               <div class="comb-desc">最高质量评分模型</div>
               <div class="comb-numbers">
-                <span class="comb-label">红球</span>
-                <span class="comb-red" v-for="r in getCombination('silver').red" :key="r">{{ String(r).padStart(2, '0') }}</span>
+                <span class="comb-label">{{ redLabel(lotteryType) }}</span>
+                <span class="comb-red" v-for="(r, i) in getCombination('silver').red" :key="i">{{ fmtBall(r) }}</span>
               </div>
-              <div class="comb-numbers">
-                <span class="comb-label">蓝球</span>
-                <span class="comb-blue" v-for="b in getCombination('silver').blue" :key="b">{{ String(b).padStart(2, '0') }}</span>
+              <div v-if="hasBlue(lotteryType)" class="comb-numbers">
+                <span class="comb-label">{{ blueLabel(lotteryType) }}</span>
+                <span class="comb-blue" v-for="(b, i) in getCombination('silver').blue" :key="i">{{ fmtBall(b) }}</span>
               </div>
               <div class="comb-confidence">评分：{{ getCombination('silver').score }}</div>
             </div>
@@ -188,12 +197,12 @@
               <div class="comb-rank">🥉 综合稳妥</div>
               <div class="comb-desc">频率 + 覆盖均衡</div>
               <div class="comb-numbers">
-                <span class="comb-label">红球</span>
-                <span class="comb-red" v-for="r in getCombination('bronze').red" :key="r">{{ String(r).padStart(2, '0') }}</span>
+                <span class="comb-label">{{ redLabel(lotteryType) }}</span>
+                <span class="comb-red" v-for="(r, i) in getCombination('bronze').red" :key="i">{{ fmtBall(r) }}</span>
               </div>
-              <div class="comb-numbers">
-                <span class="comb-label">蓝球</span>
-                <span class="comb-blue" v-for="b in getCombination('bronze').blue" :key="b">{{ String(b).padStart(2, '0') }}</span>
+              <div v-if="hasBlue(lotteryType)" class="comb-numbers">
+                <span class="comb-label">{{ blueLabel(lotteryType) }}</span>
+                <span class="comb-blue" v-for="(b, i) in getCombination('bronze').blue" :key="i">{{ fmtBall(b) }}</span>
               </div>
               <div class="comb-confidence">综合推荐</div>
             </div>
@@ -202,7 +211,7 @@
       </div>
 
       <!-- ---- 复试分析卡片 ---- -->
-      <div v-if="fushiPlans && fushiPlans.length > 0" class="fushi-box">
+      <div v-if="!isDigit(lotteryType) && forecasts.length > 0 && fushiPlans && fushiPlans.length > 0" class="fushi-box">
         <div class="fushi-header">
           <span class="fushi-icon">🎲</span>
           <span class="fushi-title">复试最优方案</span>
@@ -294,42 +303,44 @@
         </div>
         <div class="result-numbers">
           <div class="number-row">
-            <span class="label">红球</span>
+            <span class="label">{{ redLabel(lotteryType) }}</span>
             <div class="number-group">
-              <span v-for="r in result.red" :key="r" class="ball ball-red" :class="{ 'ball-matched': recommendation?.red?.includes(r) }">
-                {{ String(r).padStart(2, '0') }}
-                <span v-if="recommendation?.red?.includes(r)" class="match-mark">✓</span>
+              <span v-for="(r, i) in result.red" :key="i" class="ball ball-red" :class="{ 'ball-matched': isRecRed(r, i) }">
+                {{ fmtBall(r) }}
+                <span v-if="isRecRed(r, i)" class="match-mark">✓</span>
               </span>
             </div>
           </div>
-          <div class="number-row">
-            <span class="label">蓝球</span>
+          <div v-if="hasBlue(lotteryType)" class="number-row">
+            <span class="label">{{ blueLabel(lotteryType) }}</span>
             <div class="number-group">
               <template v-if="Array.isArray(result.blue)">
-                <span v-for="b in result.blue" :key="b" class="ball ball-blue" :class="{ 'ball-matched': recommendation?.blue?.includes?.(b) }">
-                  {{ String(b).padStart(2, '0') }}
-                  <span v-if="recommendation?.blue?.includes?.(b)" class="match-mark">✓</span>
+                <span v-for="(b, i) in result.blue" :key="i" class="ball ball-blue" :class="{ 'ball-matched': isRecBlue(b) }">
+                  {{ fmtBall(b) }}
+                  <span v-if="isRecBlue(b)" class="match-mark">✓</span>
                 </span>
               </template>
-              <span v-else class="ball ball-blue" :class="{ 'ball-matched': recommendation?.blue === result.blue }">
-                {{ String(result.blue).padStart(2, '0') }}
-                <span v-if="recommendation?.blue === result.blue" class="match-mark">✓</span>
+              <span v-else class="ball ball-blue" :class="{ 'ball-matched': isRecBlue(result.blue) }">
+                {{ fmtBall(result.blue) }}
+                <span v-if="isRecBlue(result.blue)" class="match-mark">✓</span>
               </span>
             </div>
           </div>
         </div>
         <div v-if="recommendation" class="match-summary">
           <div class="match-item">
-            <span class="match-label">红球命中</span>
+            <span class="match-label">{{ redLabel(lotteryType) }}命中</span>
             <span class="match-count match-red">{{ matchCount.red }}</span>
-            <span class="match-total">/ {{ lotteryType === 'ssq' ? 6 : 5 }}</span>
+            <span class="match-total">/ {{ redCount(lotteryType) }}</span>
           </div>
-          <div class="match-divider"></div>
-          <div class="match-item">
-            <span class="match-label">蓝球命中</span>
-            <span class="match-count match-blue">{{ matchCount.blue }}</span>
-            <span class="match-total">/ {{ lotteryType === 'ssq' ? 1 : 2 }}</span>
-          </div>
+          <template v-if="hasBlue(lotteryType)">
+            <div class="match-divider"></div>
+            <div class="match-item">
+              <span class="match-label">{{ blueLabel(lotteryType) }}命中</span>
+              <span class="match-count match-blue">{{ matchCount.blue }}</span>
+              <span class="match-total">/ {{ blueCount(lotteryType) }}</span>
+            </div>
+          </template>
           <div class="match-divider"></div>
           <div class="match-item">
             <span class="match-label">总命中率</span>
@@ -359,12 +370,12 @@
         </div>
 
         <el-row :gutter="20">
-          <el-col :span="14" :xs="24">
+          <el-col :span="hasBlue(lotteryType) ? 14 : 24" :xs="24">
             <div class="freq-section">
-              <div class="freq-subtitle">🔴 红球出现频率 TOP 15</div>
+              <div class="freq-subtitle">🔴 {{ redLabel(lotteryType) }}出现频率 TOP 15</div>
               <div class="freq-chart">
                 <div v-for="item in frequency.red_top" :key="item.number" class="freq-bar-row">
-                  <span class="freq-number">{{ String(item.number).padStart(2, '0') }}</span>
+                  <span class="freq-number">{{ fmtBall(item.number) }}</span>
                   <div class="freq-bar-track">
                     <div class="freq-bar" :style="{ width: item.rate + '%', background: getBarColor(item.rate) }"></div>
                   </div>
@@ -374,12 +385,12 @@
               </div>
             </div>
           </el-col>
-          <el-col :span="10" :xs="24">
+          <el-col v-if="hasBlue(lotteryType)" :span="10" :xs="24">
             <div class="freq-section">
-              <div class="freq-subtitle">🔵 蓝球出现频率</div>
+              <div class="freq-subtitle">🔵 {{ blueLabel(lotteryType) }}出现频率</div>
               <div class="freq-chart">
                 <div v-for="item in frequency.blue_top" :key="item.number" class="freq-bar-row">
-                  <span class="freq-number">{{ String(item.number).padStart(2, '0') }}</span>
+                  <span class="freq-number">{{ fmtBall(item.number) }}</span>
                   <div class="freq-bar-track">
                     <div class="freq-bar freq-bar-blue" :style="{ width: item.rate + '%', background: getBlueBarColor(item.rate) }"></div>
                   </div>
@@ -402,15 +413,15 @@
                 </el-tag>
               </template>
             </el-table-column>
-            <el-table-column label="红球" min-width="200">
+            <el-table-column :label="redLabel(lotteryType)" min-width="200">
               <template #default="{ row }">
-                <span v-for="r in row.red" :key="r" class="ball ball-red ball-tiny">{{ String(r).padStart(2, '0') }}</span>
+                <span v-for="(r, i) in row.red" :key="i" class="ball ball-red ball-tiny">{{ fmtBall(r) }}</span>
               </template>
             </el-table-column>
-            <el-table-column label="蓝球" width="120">
+            <el-table-column v-if="hasBlue(lotteryType)" :label="blueLabel(lotteryType)" width="120">
               <template #default="{ row }">
-                <span v-if="Array.isArray(row.blue)" v-for="b in row.blue" :key="b" class="ball ball-blue ball-tiny">{{ String(b).padStart(2, '0') }}</span>
-                <span v-else class="ball ball-blue ball-tiny">{{ String(row.blue).padStart(2, '0') }}</span>
+                <span v-if="Array.isArray(row.blue)" v-for="(b, i) in row.blue" :key="i" class="ball ball-blue ball-tiny">{{ fmtBall(b) }}</span>
+                <span v-else class="ball ball-blue ball-tiny">{{ fmtBall(row.blue) }}</span>
               </template>
             </el-table-column>
             <el-table-column prop="model_name" label="模型" min-width="180" show-overflow-tooltip />
@@ -442,22 +453,22 @@
           size="default"
           max-height="500"
         >
-          <el-table-column label="红球" min-width="280">
+          <el-table-column :label="redLabel(lotteryType)" min-width="280">
             <template #default="{ row }">
-              <span v-for="r in row.red" :key="r" class="ball ball-red ball-small">
-                {{ String(r).padStart(2, '0') }}
+              <span v-for="(r, i) in row.red" :key="i" class="ball ball-red ball-small">
+                {{ fmtBall(r) }}
               </span>
             </template>
           </el-table-column>
-          <el-table-column label="蓝球" width="140">
+          <el-table-column v-if="hasBlue(lotteryType)" :label="blueLabel(lotteryType)" width="140">
             <template #default="{ row }">
               <template v-if="Array.isArray(row.blue)">
-                <span v-for="b in row.blue" :key="b" class="ball ball-blue ball-small">
-                  {{ String(b).padStart(2, '0') }}
+                <span v-for="(b, i) in row.blue" :key="i" class="ball ball-blue ball-small">
+                  {{ fmtBall(b) }}
                 </span>
               </template>
               <span v-else class="ball ball-blue ball-small">
-                {{ String(row.blue).padStart(2, '0') }}
+                {{ fmtBall(row.blue) }}
               </span>
             </template>
           </el-table-column>
@@ -529,6 +540,9 @@ import { useRouter } from 'vue-router'
 import { getTodayAnalysis, getFushiList } from '@/api/analysis'
 import { Loading, Refresh } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
+import {
+  GAME_LIST, blueCount, blueLabel, hasBlue, isDigit, redCount, redLabel
+} from '@/config/games'
 
 const router = useRouter()
 const loading = ref(false)
@@ -573,34 +587,36 @@ const dynamicConclusionData = computed(() => {
   if (!frequency.value || frequency.value.total_count === 0) return []
   const redTop = frequency.value.red_top || []
   const blueTop = frequency.value.blue_top || []
+  const redText = redLabel(lotteryType.value)
+  const blueText = blueLabel(lotteryType.value)
   const conclusions = []
   if (redTop.length > 0) {
     const top = redTop[0]
     conclusions.push({
-      conclusion: `🔴 红球 ${String(top.number).padStart(2,'0')} 极热`,
+      conclusion: `🔴 ${redText} ${fmtBall(top.number)} 极热`,
       detail: `出现率 ${top.rate}%，远高于其他号码`
     })
   }
   const stable = redTop.filter(item => item.rate >= 20)
   if (stable.length >= 3) {
-    const nums = stable.slice(0,3).map(i => String(i.number).padStart(2,'0')).join('、')
+    const nums = stable.slice(0, 3).map(i => fmtBall(i.number)).join('、')
     conclusions.push({
-      conclusion: `🔴 红球 ${nums} 稳定`,
+      conclusion: `🔴 ${redText} ${nums} 稳定`,
       detail: `出现率均超过 20%`
     })
   }
   if (blueTop.length > 0) {
     const top = blueTop[0]
     conclusions.push({
-      conclusion: `🔵 蓝球 ${String(top.number).padStart(2,'0')} 超热`,
-      detail: `出现率 ${top.rate}%，蓝球首选`
+      conclusion: `🔵 ${blueText} ${fmtBall(top.number)} 超热`,
+      detail: `出现率 ${top.rate}%，${blueText}首选`
     })
   }
   if (blueTop.length > 1) {
     const second = blueTop[1]
     conclusions.push({
-      conclusion: `🔵 蓝球 ${String(second.number).padStart(2,'0')} 次热`,
-      detail: `出现率 ${second.rate}%，蓝球次选`
+      conclusion: `🔵 ${blueText} ${fmtBall(second.number)} 次热`,
+      detail: `出现率 ${second.rate}%，${blueText}次选`
     })
   }
   conclusions.push({
@@ -612,11 +628,20 @@ const dynamicConclusionData = computed(() => {
 
 const goToPredict = () => { router.push('/predict') }
 
+// 号码展示：数字型就是单个数字，选号型补零对齐
+const fmtBall = (n) => {
+  if (n === null || n === undefined || n === '') return '-'
+  return isDigit(lotteryType.value) ? String(n) : String(n).padStart(2, '0')
+}
+
 const matchCount = computed(() => {
   if (!recommendation.value || !result.value) return { red: 0, blue: 0 }
   const recRed = recommendation.value.red || []
   const resRed = result.value.red || []
-  const redMatch = recRed.filter(r => resRed.includes(r)).length
+  // 数字型彩种位序敏感：按位置逐一比对；选号型比集合交集
+  const redMatch = isDigit(lotteryType.value)
+    ? recRed.filter((r, i) => resRed[i] === r).length
+    : recRed.filter(r => resRed.includes(r)).length
   let blueMatch = 0
   const recBlue = recommendation.value.blue
   const resBlue = result.value.blue
@@ -634,10 +659,23 @@ const matchCount = computed(() => {
   return { red: redMatch, blue: blueMatch }
 })
 
+// 预测号码是否被推荐命中（数字型按位置判定，选号型按是否存在判定）
+const isRecRed = (value, index) => {
+  const rec = recommendation.value?.red
+  if (!Array.isArray(rec)) return false
+  return isDigit(lotteryType.value) ? rec[index] === value : rec.includes(value)
+}
+
+const isRecBlue = (value) => {
+  const rec = recommendation.value?.blue
+  if (Array.isArray(rec)) return rec.includes(value)
+  return rec === value
+}
+
 const matchRate = computed(() => {
-  const total = 7
+  const total = redCount(lotteryType.value) + blueCount(lotteryType.value)
   const matched = matchCount.value.red + matchCount.value.blue
-  return Math.round((matched / total) * 100)
+  return Math.round((matched / Math.max(total, 1)) * 100)
 })
 
 const confidenceColor = computed(() => {
@@ -759,6 +797,12 @@ const fetchData = async () => {
 // ---- 复试相关 ----
 
 const _loadLatestFushi = async () => {
+  // 数字型彩种没有复式方案，直接清空即可
+  if (isDigit(lotteryType.value)) {
+    fushiPlans.value = []
+    fushiDate.value = ''
+    return
+  }
   try {
     const res = await getFushiList(lotteryType.value, null, 3)
     if (res.items && res.items.length > 0) {

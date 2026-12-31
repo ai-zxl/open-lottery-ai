@@ -5,8 +5,9 @@
       <el-form label-width="120px" label-position="top" class="predict-form">
         <el-form-item label="彩种">
           <el-radio-group v-model="lotteryType" @change="onLotteryChange">
-            <el-radio value="ssq">双色球</el-radio>
-            <el-radio value="dlt">大乐透</el-radio>
+            <el-radio v-for="game in GAME_LIST" :key="game.code" :value="game.code">
+              {{ game.icon }} {{ game.name }}
+            </el-radio>
           </el-radio-group>
         </el-form-item>
 
@@ -115,25 +116,44 @@
       <template #header>
         <div class="result-header">
           <span>🎯 集成预测（{{ ensembleResult.model_version }}）</span>
-          <el-tag type="warning">{{ ensembleResult.forecast_date }}</el-tag>
+          <div>
+            <el-tag type="warning">{{ ensembleResult.forecast_date }}</el-tag>
+            <el-button size="small" type="primary" plain style="margin-left:8px;" @click="$router.push('/evaluation')">
+              查看显著性门控
+            </el-button>
+          </div>
         </div>
       </template>
+      <el-alert
+        :type="ensembleResult.signal_approved ? 'success' : 'warning'"
+        :closable="false"
+        show-icon
+        title="结果解读"
+        :description="ensembleResult.note || '集成采用等权融合并仅纳入 forward 模型；按 OOS 置信下界选模而非最高命中率。'"
+        style="margin-bottom:12px;"
+      />
       <p class="ball-row">
-        <strong>红球（前区）：</strong>
+        <strong>{{ redLabel(lotteryType) }}：</strong>
         <el-tag v-for="r in ensembleResult.red" :key="'er'+r" size="large" class="result-tag">{{ r }}</el-tag>
       </p>
-      <p class="ball-row">
-        <strong>蓝球（后区）：</strong>
+      <p v-if="hasBlue(lotteryType)" class="ball-row">
+        <strong>{{ blueLabel(lotteryType) }}：</strong>
         <el-tag v-for="b in ensembleResult.blue" :key="'eb'+b" size="large" type="danger" class="result-tag">{{ b }}</el-tag>
       </p>
       <p><strong>质量评分：</strong>{{ ensembleResult.quality_score }}</p>
-      <el-divider content-position="left">融合成员（权重 = 回测命中率）</el-divider>
+      <el-divider content-position="left">融合成员（等权，规避 winner's curse）</el-divider>
       <el-table :data="ensembleResult.members" size="small" max-height="220">
         <el-table-column prop="model_name" label="模型" min-width="240" show-overflow-tooltip />
         <el-table-column prop="hit_total" label="回测命中率" width="110">
           <template #default="{ row }">{{ (row.hit_total * 100).toFixed(1) }}%</template>
         </el-table-column>
-        <el-table-column prop="weight" label="权重" width="90" />
+        <el-table-column prop="ci_low" label="置信下界" width="100">
+          <template #default="{ row }">{{ row.ci_low == null ? '-' : (row.ci_low * 100).toFixed(1) + '%' }}</template>
+        </el-table-column>
+        <el-table-column prop="q_value" label="BH-FDR q" width="105">
+          <template #default="{ row }">{{ row.q_value == null ? '-' : row.q_value.toFixed(4) }}</template>
+        </el-table-column>
+        <el-table-column prop="weight" label="权重" width="80" />
       </el-table>
     </el-card>
 
@@ -141,10 +161,24 @@
     <el-card shadow="hover" style="margin-top:20px;">
       <template #header>
         <div class="result-header">
-          <span>🏆 模型回测命中率榜单（{{ lotteryType === 'ssq' ? '双色球' : '大乐透' }}）</span>
+          <span>🏆 模型回测命中率榜单（{{ gameName(lotteryType) }}）</span>
           <el-button size="small" @click="loadLeaderboard(leaderboardPage)" :loading="leaderboardLoading">刷新</el-button>
         </div>
       </template>
+
+      <!-- 随机基线：命中率只有显著超过该值才算真实信号（与是否有评分数据无关） -->
+      <div v-if="leaderboardBaseline" class="baseline-bar">
+        <span class="baseline-title">随机基线</span>
+        <template v-if="isDigit(lotteryType)">
+          <el-tag size="small" type="info">每位 {{ (leaderboardBaseline.total * 100).toFixed(1) }}%</el-tag>
+        </template>
+        <template v-else>
+          <el-tag size="small" type="info">主段 {{ (leaderboardBaseline.red * 100).toFixed(1) }}%</el-tag>
+          <el-tag v-if="hasBlue(lotteryType)" size="small" type="info">次段 {{ (leaderboardBaseline.blue * 100).toFixed(1) }}%</el-tag>
+          <el-tag size="small" type="info">综合 {{ (leaderboardBaseline.total * 100).toFixed(1) }}%</el-tag>
+        </template>
+        <span class="baseline-note">{{ leaderboardNote }}</span>
+      </div>
 
       <!-- 加载中 -->
       <div v-if="leaderboardLoading" class="leaderboard-loading">
@@ -158,16 +192,32 @@
         <el-table :data="leaderboard" size="small" max-height="360" v-loading="leaderboardLoading">
           <el-table-column type="index" label="#" width="50" :index="leaderboardIndex" />
           <el-table-column prop="model_name" label="模型" min-width="280" show-overflow-tooltip />
-          <el-table-column prop="hit_red" label="红球命中" width="100">
+          <el-table-column prop="hit_red" :label="redLabel(lotteryType) + '命中'" width="110">
             <template #default="{ row }">{{ (row.hit_red * 100).toFixed(1) }}%</template>
           </el-table-column>
-          <el-table-column prop="hit_blue" label="蓝球命中" width="100">
+          <el-table-column v-if="hasBlue(lotteryType)" prop="hit_blue" :label="blueLabel(lotteryType) + '命中'" width="100">
             <template #default="{ row }">{{ (row.hit_blue * 100).toFixed(1) }}%</template>
           </el-table-column>
-          <el-table-column prop="hit_total" label="综合" width="90">
+          <el-table-column prop="hit_total" label="综合" width="110">
             <template #default="{ row }">
               <el-tag :type="row.hit_total >= leaderboardTopHit ? 'success' : 'info'" size="small">
-                {{ (row.hit_total * 100).toFixed(1) }}%
+                {{ formatHitTotal(row.hit_total) }}
+              </el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column label="95% 区间" width="170">
+            <template #default="{ row }">
+              <span v-if="row.hit_total_ci">{{ formatHitInterval(row.hit_total_ci) }}</span>
+              <span v-else class="muted">—</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="置信下界" width="100">
+            <template #default="{ row }">{{ num(row.ci_low, 4) }}</template>
+          </el-table-column>
+          <el-table-column label="显著性" width="90">
+            <template #default="{ row }">
+              <el-tag :type="row.significant ? 'success' : 'info'" size="small">
+                {{ row.significant ? '高于基线' : '未显著' }}
               </el-tag>
             </template>
           </el-table-column>
@@ -234,22 +284,22 @@
               </div>
             </template>
             <div v-if="item.success" class="result-content">
-              <p><strong>彩种：</strong>{{ item.data.lottery_type === 'ssq' ? '双色球' : '大乐透' }}</p>
+              <p><strong>彩种：</strong>{{ gameName(item.data.lottery_type) }}</p>
               <p><strong>预测日期：</strong>{{ item.data.forecast_date }}</p>
               <p class="ball-row">
-                <strong>红球（前区）：</strong>
+                <strong>{{ redLabel(lotteryType) }}：</strong>
                 <el-tag
-                  v-for="r in item.data.red"
-                  :key="r"
+                  v-for="(r, idx) in item.data.red"
+                  :key="'r' + idx"
                   size="default"
                   class="result-tag"
                 >{{ r }}</el-tag>
               </p>
-              <p class="ball-row">
-                <strong>蓝球（后区）：</strong>
+              <p v-if="hasBlue(lotteryType)" class="ball-row">
+                <strong>{{ blueLabel(lotteryType) }}：</strong>
                 <el-tag
-                  v-for="b in item.data.blue"
-                  :key="b"
+                  v-for="(b, idx) in item.data.blue"
+                  :key="'b' + idx"
                   size="default"
                   type="danger"
                   class="result-tag"
@@ -295,6 +345,7 @@ import {listModels} from '@/api/model'
 import {batchPredictStream, runBacktest, getLeaderboard, ensemblePredict} from '@/api/predict'
 import {ElMessage} from 'element-plus'
 import {Close, MagicStick, ArrowDown, Loading} from '@element-plus/icons-vue'
+import {GAME_LIST, blueLabel, gameName, hasBlue, isDigit, redLabel} from '@/config/games'
 import request from '@/utils/request'
 
 const lotteryType = ref('ssq')
@@ -316,9 +367,29 @@ const LEADERBOARD_PAGE_SIZE = 10
 const leaderboardPage = ref(1)
 const leaderboardTotal = ref(0)
 const leaderboardTopHit = ref(0)
+// 随机基线与显著性说明（后端返回）：命中率只有超过基线 ±1.96σ 才算真实信号
+const leaderboardBaseline = ref(null)
+const leaderboardNote = ref('')
 // 表格序号跨页连续
 const leaderboardIndex = (i) => (leaderboardPage.value - 1) * LEADERBOARD_PAGE_SIZE + i + 1
 let backtestTimer = null
+
+// 通用数值格式化（供榜单置信下界等列使用）
+const num = (v, d = 4) => (v == null ? '—' : Number(v).toFixed(d))
+
+// 综合命中：选号型为加权命中率(0~1)，数字型为每期平均命中位数(0~位数)
+const formatHitTotal = (value) => {
+  const num = Number(value || 0)
+  if (isDigit(lotteryType.value)) return `${num.toFixed(2)} 位`
+  return `${(num * 100).toFixed(1)}%`
+}
+
+// 命中率 95% 置信区间：数字型按「位」展示，选号型按百分比展示
+const formatHitInterval = (ci) => {
+  if (!ci) return '—'
+  if (ci.unit === 'position') return `${Number(ci.low).toFixed(2)} ~ ${Number(ci.high).toFixed(2)} 位`
+  return `${(Number(ci.low) * 100).toFixed(1)}% ~ ${(Number(ci.high) * 100).toFixed(1)}%`
+}
 
 // ===== 批量预测实时进度（流式）=====
 const predictProgress = ref({
@@ -518,8 +589,11 @@ const loadLeaderboard = async (page = 1) => {
   try {
     const res = await getLeaderboard(lotteryType.value, page, LEADERBOARD_PAGE_SIZE)
     const rows = res.leaderboard || res.data?.leaderboard || []
+    const payload = res.leaderboard ? res : (res.data || {})
     leaderboard.value = rows
-    leaderboardTotal.value = res.total ?? res.data?.total ?? rows.length
+    leaderboardTotal.value = payload.total ?? res.total ?? rows.length
+    leaderboardBaseline.value = payload.baseline || null
+    leaderboardNote.value = payload.significance_note || ''
     // 首页第一名即全局最高命中率，用于标签高亮
     if (page === 1 && rows.length > 0) {
       leaderboardTopHit.value = rows[0].hit_total
@@ -534,7 +608,7 @@ const loadLeaderboard = async (page = 1) => {
 // 翻页：按页向服务端请求
 const onLeaderboardPageChange = (p) => loadLeaderboard(p)
 
-// ===== 集成预测：加权融合回测 Top-K 模型 =====
+// ===== 集成预测：按 OOS 置信下界选模并等权融合 =====
 const handleEnsemble = async () => {
   ensembleLoading.value = true
   try {
@@ -623,6 +697,9 @@ const handlePredict = async () => {
       msg = '请求超时，请稍后重试'
     } else if (error.response?.status === 404) {
       msg = '模型文件不存在，请确认模型已训练'
+    } else if (/Object prototype/.test(msg)) {
+      console.error('[handlePredict] 前端渲染异常:', error)
+      msg = '预测结果渲染异常，请刷新页面后重试'
     }
     globalError.value = msg
     ElMessage.error('批量预测失败：' + msg)
@@ -684,7 +761,12 @@ const runSmartPipeline = async () => {
       backtestTaskId = await submitBacktestTask()
       ElMessage.info('回测任务已提交后台执行')
     } catch (e) {
-      ElMessage.warning('回测提交失败：' + (e.message || ''))
+      const detail = e.response?.data?.detail || e.message || ''
+      ElMessage.warning(
+        e.response?.status === 429
+          ? '回测队列暂忙，本次跳过后台评分刷新，仍可继续预测'
+          : '回测提交失败：' + detail
+      )
     }
     await loadLeaderboard().catch(() => {})
     // 记录提交回测前是否已有评分：老用户直接用旧评分集成，新用户需等首次回测
@@ -694,7 +776,7 @@ const runSmartPipeline = async () => {
     pipelineStage.value = 'select'
     await smartSelectAndPredict()
 
-    // 阶段 3：集成预测（按回测命中率加权融合 Top-K）
+    // 阶段 3：集成预测（按 OOS 置信下界选模并等权融合）
     pipelineStage.value = 'ensemble'
     const doEnsemble = async () => {
       const res = await ensemblePredict(lotteryType.value, 5)
@@ -809,6 +891,21 @@ onUnmounted(() => {
   color: #909399;
   font-size: 14px;
 }
+/* 随机基线提示条：提醒命中率需显著超过基线才算信号 */
+.baseline-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 10px;
+  margin-bottom: 10px;
+  background: #f4f6f9;
+  border-left: 3px solid #909399;
+  border-radius: 4px;
+}
+.baseline-title { font-size: 13px; font-weight: 600; color: #606266; }
+.baseline-note { font-size: 12px; color: #909399; }
+.muted { color: #c0c4cc; }
 .leaderboard-pagination {
   display: flex;
   justify-content: flex-end;

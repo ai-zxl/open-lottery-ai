@@ -5,8 +5,9 @@
       <div class="toolbar">
         <div class="toolbar-left">
           <el-radio-group v-model="lotteryType" @change="onTypeChange" size="default">
-            <el-radio-button value="ssq">🟥 双色球</el-radio-button>
-            <el-radio-button value="dlt">🟧 大乐透</el-radio-button>
+            <el-radio-button v-for="game in GAME_LIST" :key="game.code" :value="game.code">
+              {{ game.icon }} {{ game.name }}
+            </el-radio-button>
           </el-radio-group>
           <el-select
             v-model="selectedIssue"
@@ -51,18 +52,18 @@
         </div>
         <div class="draw-numbers">
           <div class="number-row">
-            <span class="label">🔴 {{ lotteryType === 'ssq' ? '红球' : '前区' }}</span>
+            <span class="label">🔴 {{ redLabel(lotteryType) }}</span>
             <div class="number-group">
-              <span v-for="r in detail.draw.red" :key="r" class="ball ball-red">
-                {{ String(r).padStart(2, '0') }}
+              <span v-for="(r, i) in detail.draw.red" :key="i" class="ball ball-red">
+                {{ fmtBall(r) }}
               </span>
             </div>
           </div>
-          <div class="number-row">
-            <span class="label">🔵 {{ lotteryType === 'ssq' ? '蓝球' : '后区' }}</span>
+          <div v-if="hasBlue(lotteryType)" class="number-row">
+            <span class="label">🔵 {{ blueLabel(lotteryType) }}</span>
             <div class="number-group">
-              <span v-for="b in detail.draw.blue" :key="b" class="ball ball-blue">
-                {{ String(b).padStart(2, '0') }}
+              <span v-for="(b, i) in detail.draw.blue" :key="i" class="ball ball-blue">
+                {{ fmtBall(b) }}
               </span>
             </div>
           </div>
@@ -92,13 +93,14 @@
         </el-row>
       </el-card>
 
-      <!-- ---- 命中数分布 ---- -->
+      <!-- ---- 命中数分布（仅高命中档位） ---- -->
       <el-card class="dist-card" shadow="hover">
         <template #header>
-          <span class="card-title">📊 命中数分布</span>
+          <span class="card-title">📊 命中数分布（仅高命中档位）</span>
         </template>
-        <div class="dist-bars">
-          <div v-for="d in detail.hit_distribution" :key="d.total_hits" class="dist-row">
+        <el-empty v-if="!highHitDistribution.length" description="本期暂无高命中预测" :image-size="60" />
+        <div v-else class="dist-bars">
+          <div v-for="d in highHitDistribution" :key="d.total_hits" class="dist-row">
             <span class="dist-label">{{ d.total_hits }} 中</span>
             <div class="dist-track">
               <div
@@ -115,8 +117,67 @@
       <!-- ---- 奖级汇总 ---- -->
       <el-card v-if="detail.prize_summary.length" class="prize-card" shadow="hover">
         <template #header>
-          <span class="card-title">🏆 中奖奖级汇总（按官方规则判定）</span>
+          <div class="card-header">
+            <span class="card-title">🏆 中奖奖级汇总（按官方规则判定）</span>
+            <div class="prize-header-tags">
+              <el-tag type="warning" size="small" round>中奖率 {{ detail.prize_stats.win_ratio }}%</el-tag>
+              <el-tag
+                :type="detail.prize_stats.net_profit >= 0 ? 'success' : 'info'"
+                size="small" round
+              >
+                {{ detail.prize_stats.net_profit >= 0 ? '盈利' : '亏损' }}
+                {{ fmtMoney(Math.abs(detail.prize_stats.net_profit)) }}
+              </el-tag>
+            </div>
+          </div>
         </template>
+
+        <!-- 金额与比例分析 -->
+        <el-row :gutter="12" class="money-row">
+          <el-col :xs="12" :sm="8" :md="4">
+            <div class="money-item">
+              <div class="money-value">{{ detail.prize_stats.total_bet_count }}</div>
+              <div class="money-label">购买注数</div>
+            </div>
+          </el-col>
+          <el-col :xs="12" :sm="8" :md="4">
+            <div class="money-item money-cost">
+              <div class="money-value">{{ fmtMoney(detail.prize_stats.total_bet_amount) }}</div>
+              <div class="money-label">购买金额（{{ detail.prize_stats.unit_bet_amount }}元/注）</div>
+            </div>
+          </el-col>
+          <el-col :xs="12" :sm="8" :md="4">
+            <div class="money-item money-win">
+              <div class="money-value">{{ detail.prize_stats.win_count }}</div>
+              <div class="money-label">中奖注数</div>
+            </div>
+          </el-col>
+          <el-col :xs="12" :sm="8" :md="4">
+            <div class="money-item money-prize">
+              <div class="money-value">{{ fmtMoney(detail.prize_stats.fixed_prize_amount) }}</div>
+              <div class="money-label">
+                中奖金额（固定奖）
+                <span v-if="detail.prize_stats.float_prize_count" class="float-hint">
+                  +浮动奖 {{ detail.prize_stats.float_prize_count }} 注
+                </span>
+              </div>
+            </div>
+          </el-col>
+          <el-col :xs="12" :sm="8" :md="4">
+            <div class="money-item" :class="detail.prize_stats.net_profit >= 0 ? 'money-profit' : 'money-loss'">
+              <div class="money-value">{{ detail.prize_stats.net_profit >= 0 ? '+' : '-' }}{{ fmtMoney(Math.abs(detail.prize_stats.net_profit)) }}</div>
+              <div class="money-label">盈亏</div>
+            </div>
+          </el-col>
+          <el-col :xs="12" :sm="8" :md="4">
+            <div class="money-item">
+              <div class="money-value">{{ detail.prize_stats.roi }}%</div>
+              <div class="money-label">回收率（固定奖/投入）</div>
+            </div>
+          </el-col>
+        </el-row>
+
+        <!-- 奖级明细 -->
         <div class="prize-tags">
           <div v-for="p in detail.prize_summary" :key="p.prize" class="prize-tag-item">
             <el-tag :type="prizeTagType(p.prize)" size="large" effect="dark" round>
@@ -125,7 +186,14 @@
             <span class="prize-count">
               <strong style="color:#f56c6c;">{{ p.count }}</strong> 注
             </span>
+            <span class="prize-money" :class="{ 'prize-float': p.is_float }">
+              {{ p.is_float ? '浮动奖' : fmtMoney(p.unit_amount) + ' × ' + p.count + ' = ' + fmtMoney(p.subtotal) }}
+            </span>
           </div>
+        </div>
+
+        <div v-if="detail.prize_stats.float_prize_count" class="prize-note">
+          一、二等奖为浮动奖，共 {{ detail.prize_stats.float_prize_count }} 注，单注奖金以官方公告为准，未计入上方中奖金额。
         </div>
       </el-card>
 
@@ -216,8 +284,8 @@
       <el-card class="list-card" shadow="hover">
         <template #header>
           <div class="list-header">
-            <span class="card-title">📋 预测命中明细（按命中数降序）</span>
-            <el-tag type="info" size="small" round>共 {{ detail.total_forecasts }} 条</el-tag>
+            <span class="card-title">📋 预测命中明细（按命中数降序，仅高命中档位）</span>
+            <el-tag type="info" size="small" round>共 {{ highHitItems.length }} 条</el-tag>
           </div>
         </template>
 
@@ -228,52 +296,53 @@
           style="width:100%;"
           size="default"
           max-height="560"
+          empty-text="本期暂无高命中预测记录"
         >
           <el-table-column label="排名" width="70" align="center">
             <template #default="{ $index }">
               <span class="rank-badge" :class="rankClass($index + (currentPage - 1) * pageSize)">{{ $index + 1 + (currentPage - 1) * pageSize }}</span>
             </template>
           </el-table-column>
-          <el-table-column :label="lotteryType === 'ssq' ? '红球' : '前区'" min-width="260">
+          <el-table-column :label="redLabel(lotteryType)" min-width="260">
             <template #default="{ row }">
               <span
-                v-for="r in row.red"
-                :key="r"
+                v-for="(r, i) in row.red"
+                :key="i"
                 class="ball ball-red ball-small"
                 :class="{ 'ball-hit': row.hit_red_numbers.includes(r) }"
               >
-                {{ String(r).padStart(2, '0') }}
+                {{ fmtBall(r) }}
               </span>
             </template>
           </el-table-column>
-          <el-table-column :label="lotteryType === 'ssq' ? '蓝球' : '后区'" width="120">
+          <el-table-column v-if="hasBlue(lotteryType)" :label="blueLabel(lotteryType)" width="120">
             <template #default="{ row }">
               <span
-                v-for="b in row.blue"
-                :key="b"
+                v-for="(b, i) in row.blue"
+                :key="i"
                 class="ball ball-blue ball-small"
                 :class="{ 'ball-hit': row.hit_blue_numbers.includes(b) }"
               >
-                {{ String(b).padStart(2, '0') }}
+                {{ fmtBall(b) }}
               </span>
             </template>
           </el-table-column>
-          <el-table-column label="红命中" width="90" align="center">
+          <el-table-column :label="redLabel(lotteryType) + '命中'" width="110" align="center">
             <template #default="{ row }">
               <span class="hit-num hit-red">{{ row.red_hits }}</span>
-              <span class="hit-total">/ {{ lotteryType === 'ssq' ? 6 : 5 }}</span>
+              <span class="hit-total">/ {{ redCount(lotteryType) }}</span>
             </template>
           </el-table-column>
-          <el-table-column label="蓝命中" width="90" align="center">
+          <el-table-column v-if="hasBlue(lotteryType)" :label="blueLabel(lotteryType) + '命中'" width="100" align="center">
             <template #default="{ row }">
               <span class="hit-num hit-blue">{{ row.blue_hits }}</span>
-              <span class="hit-total">/ {{ lotteryType === 'ssq' ? 1 : 2 }}</span>
+              <span class="hit-total">/ {{ blueCount(lotteryType) }}</span>
             </template>
           </el-table-column>
-          <el-table-column label="总命中" width="90" align="center">
+          <el-table-column label="总命中" width="100" align="center">
             <template #default="{ row }">
               <span class="hit-total-num" :class="'hit-total-' + row.total_hits">{{ row.total_hits }}</span>
-              <span class="hit-total">/ 7</span>
+              <span class="hit-total">/ {{ redCount(lotteryType) + blueCount(lotteryType) }}</span>
             </template>
           </el-table-column>
           <el-table-column label="奖级" width="100" align="center">
@@ -302,7 +371,7 @@
             v-model:current-page="currentPage"
             v-model:page-size="pageSize"
             :page-sizes="[20, 50, 100, 200]"
-            :total="detail.total_forecasts"
+            :total="highHitItems.length"
             layout="total, sizes, prev, pager, next"
             small
             @size-change="onPageSizeChange"
@@ -319,6 +388,9 @@ import { computed, onMounted, ref } from 'vue'
 import { Loading, Refresh } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 import { getAnalyzableDraws, getDrawHitAnalysis } from '@/api/hitAnalysis'
+import {
+  GAME_LIST, blueCount, blueLabel, gameName, hasBlue, isDigit, redCount, redLabel
+} from '@/config/games'
 
 const lotteryType = ref('ssq')
 const draws = ref([])
@@ -331,27 +403,57 @@ const currentPage = ref(1)
 const pageSize = ref(20)
 
 // 彩种中文名
-const lotteryName = computed(() => lotteryType.value === 'ssq' ? '双色球' : '大乐透')
+const lotteryName = computed(() => gameName(lotteryType.value))
 
-// 最佳命中（明细已按命中降序，取第一条）
+// 号码展示：数字型就是单个数字，选号型补零对齐
+const fmtBall = (n) => {
+  if (n === null || n === undefined || n === '') return '-'
+  return isDigit(lotteryType.value) ? String(n) : String(n).padStart(2, '0')
+}
+
+// 高命中闸门：选号型 5 中，数字型按位数取 2 中（排列五 3 中）
+const highHitThreshold = computed(() => {
+  if (!isDigit(lotteryType.value)) return 5
+  return redCount(lotteryType.value) >= 5 ? 3 : 2
+})
+
+// 仅保留高命中的预测明细（低命中记录不再展示）
+const highHitItems = computed(() => {
+  const items = detail.value?.items || []
+  return items.filter(x => x.total_hits >= highHitThreshold.value)
+})
+
+// 最佳命中（取高命中明细的第一条，已按命中降序）
 const bestHit = computed(() => {
-  const first = detail.value?.items?.[0]
+  const first = highHitItems.value[0]
   if (!first) return { total_hits: 0, prize: '未中奖' }
   return { total_hits: first.total_hits, prize: first.prize }
 })
 
-// 明细分页（全部预测，不再区分保留/剔除）
+// 命中分布（仅高命中档位）
+const highHitDistribution = computed(() => {
+  const dist = detail.value?.hit_distribution || []
+  return dist.filter(d => d.total_hits >= highHitThreshold.value)
+})
+
+// 明细分页（基于高命中记录）
 const pagedItems = computed(() => {
-  const items = detail.value?.items || []
+  const items = highHitItems.value
   const start = (currentPage.value - 1) * pageSize.value
   return items.slice(start, start + pageSize.value)
 })
 
-// 命中分布条宽度百分比（按总数归一化）
+// 命中分布条宽度百分比（按高命中总数归一化）
 const distPct = (count) => {
-  const total = detail.value?.total_forecasts || 0
+  const total = highHitItems.value.length
   if (total === 0) return 0
   return count / total * 100
+}
+
+// 金额格式化（¥1,234）
+const fmtMoney = (v) => {
+  const n = Number(v || 0)
+  return '¥' + n.toLocaleString('zh-CN')
 }
 
 // 奖级标签颜色
@@ -575,6 +677,29 @@ onMounted(fetchDraws)
 .dist-count-bar { background: linear-gradient(90deg, #79bbff, #409EFF); }
 .dist-count { width: 50px; text-align: right; font-size: 13px; font-weight: 600; color: #409EFF; flex-shrink: 0; }
 
+/* 奖级汇总 - 金额与比例 */
+.prize-header-tags { display: flex; gap: 8px; flex-wrap: wrap; }
+.money-row { margin-bottom: 16px; }
+.money-item {
+  text-align: center;
+  padding: 10px 6px;
+  background: #f5f7fa;
+  border-radius: 8px;
+}
+.money-cost { background: #f4f4f5; }
+.money-win { background: #fdf6ec; }
+.money-prize { background: #fef0f0; }
+.money-profit { background: #f0f9eb; }
+.money-loss { background: #f4f4f5; }
+.money-value { font-size: 20px; font-weight: 700; color: #303133; }
+.money-cost .money-value { color: #909399; }
+.money-win .money-value { color: #e6a23c; }
+.money-prize .money-value { color: #f56c6c; }
+.money-profit .money-value { color: #67c23a; }
+.money-loss .money-value { color: #909399; }
+.money-label { font-size: 12px; color: #909399; margin-top: 2px; line-height: 1.5; }
+.float-hint { display: block; color: #e6a23c; }
+
 /* 奖级汇总 */
 .prize-tags {
   display: flex;
@@ -583,6 +708,16 @@ onMounted(fetchDraws)
 }
 .prize-tag-item { display: flex; align-items: center; gap: 8px; }
 .prize-count { font-size: 13px; color: #606266; }
+.prize-money { font-size: 12px; color: #67c23a; }
+.prize-float { color: #e6a23c; }
+.prize-note {
+  margin-top: 12px;
+  padding: 8px 12px;
+  background: #fdf6ec;
+  border-radius: 6px;
+  font-size: 12px;
+  color: #e6a23c;
+}
 
 /* 明细表 */
 .list-header {

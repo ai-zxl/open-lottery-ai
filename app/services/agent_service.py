@@ -18,8 +18,7 @@ os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
 from app.core.agent_templates import SYSTEM_PROMPT, USER_PROMPT_TEMPLATE
 from app.core.config import settings
 from app.core.database import SyncSessionLocal
-from app.models.dlt_forecast import DLTForecast
-from app.models.ssq_forecast import SSQForecast
+from app.services.game_registry import forecast_model, get_game
 
 logger = logging.getLogger(__name__)
 
@@ -69,14 +68,10 @@ class AgentService:
         # 同时查询历史数据量作为参考
         with SyncSessionLocal() as session:
             # 查询该彩种所有预测记录，按模型版本分组，取最高质量评分
-            if lottery_type == 'ssq':
-                stmt = select(SSQForecast).where(
-                    SSQForecast.model_version.isnot(None)
-                ).order_by(desc(SSQForecast.create_time))
-            else:
-                stmt = select(DLTForecast).where(
-                    DLTForecast.model_version.isnot(None)
-                ).order_by(desc(DLTForecast.create_time))
+            model_cls = forecast_model(lottery_type)
+            stmt = select(model_cls).where(
+                model_cls.model_version.isnot(None)
+            ).order_by(desc(model_cls.create_time))
             results = session.execute(stmt).scalars().all()
 
             # 按 model_version 去重，保留最新的一条记录（代表该模型的最终质量）
@@ -167,7 +162,7 @@ class AgentService:
 
     @classmethod
     def recommend_hyperparams(cls, lottery_type: str, description: str = "") -> Dict[str, Any]:
-        lottery_name = "双色球" if lottery_type == 'ssq' else "大乐透"
+        lottery_name = get_game(lottery_type)["name"]
 
         # 未配置大模型 或 已认证熔断：直接本地兜底，跳过嵌入模型加载与大模型调用
         if not _llm_configured() or cls._llm_auth_failed:

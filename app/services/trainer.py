@@ -27,13 +27,15 @@ from sklearn.preprocessing import StandardScaler
 
 from app.core.config import settings
 from .data_loader import (
-    load_ssq_data_sync, load_dlt_data_sync, get_max_issue_sync,
+    load_ssq_data_sync, load_dlt_data_sync, load_data_sync, get_max_issue_sync,
     SSQ_FEATURE_COLS, SSQ_TARGET_COLS,
     DLT_FEATURE_COLS, DLT_TARGET_COLS,
     SSQ_RED_RANGE, SSQ_BLUE_RANGE,
     DLT_FRONT_RANGE, DLT_BACK_RANGE,
+    digit_feature_cols, digit_target_cols,
 )
-from .transformer_model import LotteryClassifier
+from .game_registry import DIGIT_RANGE, get_game, history_model, is_digit
+from .transformer_model import DigitClassifier, LotteryClassifier
 
 logger = logging.getLogger(__name__)
 
@@ -49,14 +51,35 @@ def _free_vram_mb() -> float:
         return 0.0
 
 
-def _plan_batch_strategy(batch_size, seq_len, d_model, nhead, num_layers):
+def _configure_resource_limits():
+    """
+    应用 GPU/CPU 资源保护，避免训练占满资源导致前端/系统卡顿。
+    - GPU: 限制显存使用比例为 GPU_MEMORY_FRACTION（默认 95%），预留 5%
+    - CPU: 若 CPU_THREADS_LIMIT > 0，限制 torch 线程数
+    """
+    try:
+        if torch.cuda.is_available():
+            frac = max(0.1, min(1.0, float(settings.GPU_MEMORY_FRACTION)))
+            torch.cuda.set_per_process_memory_fraction(frac)
+            logger.info("🛡 资源保护：GPU 显存使用上限 %.0f%%，预留 %.0f%%", frac * 100, (1 - frac) * 100)
+
+        limit = int(settings.CPU_THREADS_LIMIT)
+        if limit > 0:
+            torch.set_num_threads(limit)
+            logger.info("🛡 资源保护：CPU 线程限制为 %d", limit)
+    except Exception as e:
+        logger.warning("资源保护配置失败（忽略）: %s", e)
+
+
+def _plan_batch_strategy(batch_size, seq_len, d_model, nhead, num_layers, input_dim=0):
     """
     长序列训练策略：返回 (micro_batch, accum_steps, grad_checkpoint)。
 
-    显存估算只按"最坏情况"做保守规划：
+    显存估算按"最坏情况"做保守规划：
       - flash 生效：注意力显存 ≈ O(seq_len · d_model)
       - flash 未生效：注意力矩阵 ≈ O(seq_len² · nhead)，此时必须缩小 micro-batch 并开梯度检查点
-    预算只取可用显存的 55%，留出临时张量与碎片余量。
+      - 额外计入输入张量 (seq_len × input_dim) 与验证阶段 logits/probs 的临时显存
+    预算取可用显存的 45%，为优化器状态、AMP 缓存与碎片留足余量。
     """
     free_mb = _free_vram_mb()
     if free_mb <= 0:
@@ -69,14 +92,17 @@ def _plan_batch_strategy(batch_size, seq_len, d_model, nhead, num_layers):
         flash_ok = False
 
     if flash_ok:
-        per_sample_mb = (seq_len * d_model * 2 * num_layers * 3) / (1024 ** 2)
+        act_mb = (seq_len * d_model * 2 * num_layers * 3) / (1024 ** 2)
     else:
-        per_sample_mb = (
+        act_mb = (
             seq_len * seq_len * nhead * 2 * num_layers * 3
             + seq_len * d_model * 2 * num_layers * 3
         ) / (1024 ** 2)
+    # 输入张量 + 验证时 logits/probs 的临时缓冲（fp16 约 2B/元素，预留 2 倍）
+    input_mb = (seq_len * max(input_dim, d_model) * 2 * 2) / (1024 ** 2) if input_dim else 0.0
+    per_sample_mb = act_mb + input_mb
 
-    budget_mb = free_mb * 0.55
+    budget_mb = free_mb * 0.45
     fit = max(1, int(budget_mb // max(per_sample_mb, 0.05)))
     micro = min(batch_size, fit)
     accum = max(1, (batch_size + micro - 1) // micro)
@@ -113,10 +139,10 @@ if torch.cuda.is_available():
 
 @torch.no_grad()
 def _eval_one_pass(model, X_val, y_val, criterion, num_red, num_blue,
-                   red_pick, blue_pick, batch_size=512):
+                   red_pick, blue_pick, batch_size=512, device=None):
     """
-    单遍验证：同时计算 val_loss + 命中率（全部在 GPU 上向量化，无 Python 逐样本循环）。
-    X_val / y_val 已在 GPU 上。
+    单遍验证：同时计算 val_loss + 命中率（全部向量化，无 Python 逐样本循环）。
+    X_val / y_val 可能驻留在 CPU（大样本场景），按批次搬到 device 上计算。
     返回 (val_loss, red_hit, blue_hit, total_hit)。
     """
     model.eval()
@@ -130,6 +156,9 @@ def _eval_one_pass(model, X_val, y_val, criterion, num_red, num_blue,
         end = min(start + batch_size, len(X_val))
         batch_x = X_val[start:end]
         batch_y = y_val[start:end]
+        if device is not None:
+            batch_x = batch_x.to(device, non_blocking=True)
+            batch_y = batch_y.to(device, non_blocking=True)
 
         with torch.autocast(device_type='cuda', dtype=torch.float16, enabled=batch_x.is_cuda):
             logits = model(batch_x).float()
@@ -161,7 +190,51 @@ def _eval_one_pass(model, X_val, y_val, criterion, num_red, num_blue,
     val_loss = total_val / max(n_batches, 1)
     r_hit = red_hit_sum / max(n_samples, 1)
     b_hit = blue_hit_sum / max(n_samples, 1)
-    return val_loss, r_hit, b_hit, (r_hit + b_hit) / 2
+    # 与 backtest_service / evaluation.metrics 统一为按选号个数加权的综合命中率
+    from app.services.evaluation.metrics import weighted_hit_rate
+    total_hit = weighted_hit_rate(r_hit, b_hit, red_pick, blue_pick)
+    return val_loss, r_hit, b_hit, total_hit
+
+
+@torch.no_grad()
+def _eval_digit_one_pass(model, X_val, y_val, criterion, num_positions,
+                         batch_size=512, device=None):
+    """
+    数字型彩种单遍验证：每位取概率最大的数字，命中位数/位数 即命中率。
+    验证数据可驻留 CPU，按批次搬到 device。
+
+    返回 (val_loss, hit_frac, 0.0, hit_frac)——与选号型保持四元组签名一致，
+    其中 hit_frac ∈ [0,1] 为「平均命中位数占位数的比例」。
+    """
+    model.eval()
+    total_val = 0.0
+    n_batches = 0
+    correct_sum = 0.0
+    n_samples = 0
+
+    for start in range(0, len(X_val), batch_size):
+        end = min(start + batch_size, len(X_val))
+        batch_x = X_val[start:end]
+        batch_y = y_val[start:end]
+        if device is not None:
+            batch_x = batch_x.to(device, non_blocking=True)
+            batch_y = batch_y.to(device, non_blocking=True)
+
+        with torch.autocast(device_type='cuda', dtype=torch.float16, enabled=batch_x.is_cuda):
+            logits = model(batch_x).float()
+        total_val += criterion(logits, batch_y).mean().item()
+        n_batches += 1
+
+        bs = end - start
+        probs = torch.sigmoid(logits).view(bs, num_positions, -1)
+        true_idx = batch_y.view(bs, num_positions, -1).argmax(dim=2)
+        pred_idx = probs.argmax(dim=2)
+        correct_sum += (pred_idx == true_idx).sum().item()
+        n_samples += bs
+
+    val_loss = total_val / max(n_batches, 1)
+    hit_frac = correct_sum / max(n_samples * num_positions, 1)
+    return val_loss, hit_frac, 0.0, hit_frac
 
 
 def train_lottery_model(lottery_type, epochs=50, batch_size=32, seq_len=30, lr=1e-4,
@@ -172,7 +245,7 @@ def train_lottery_model(lottery_type, epochs=50, batch_size=32, seq_len=30, lr=1
     训练指定彩种的分类模型。
 
     Args:
-        lottery_type: 'ssq' 或 'dlt'
+        lottery_type: ssq / dlt / fc3d / pl3 / pl5
         epochs: 训练轮数
         batch_size: 批次大小
         seq_len: 序列长度
@@ -186,7 +259,9 @@ def train_lottery_model(lottery_type, epochs=50, batch_size=32, seq_len=30, lr=1
         dict: 模型路径、损失、命中率等信息
     """
     assert direction in ('forward', 'backward'), f"direction 必须是 'forward' 或 'backward'，收到 {direction}"
-    # ---------- 0. 固定随机种子 ----------
+    # ---------- 0. 应用资源保护（GPU 95% 上限 / CPU 线程限制） ----------
+    _configure_resource_limits()
+    # ---------- 1. 固定随机种子 ----------
     # seed 为 None 时用时间戳自动生成，避免批量训练时所有模型用相同种子导致输出趋同
     if seed is None:
         seed = int(time.time()) % 2147483647
@@ -195,9 +270,21 @@ def train_lottery_model(lottery_type, epochs=50, batch_size=32, seq_len=30, lr=1
     # Early Stopping：命中率连续 patience 轮无提升时提前结束（长训练时自动放宽）
     patience = max(patience, 20, epochs // 10)
 
-    # ---------- 1. 加载数据 ----------
+    # ---------- 2. 加载数据 ----------
+    game = get_game(lottery_type)
+    family = game["family"]
+    is_digit_game = is_digit(lottery_type)
+    positions = game["positions"]
+
     logger.info(f"📊 开始加载 {lottery_type} 历史数据...")
-    if lottery_type == 'ssq':
+    if is_digit_game:
+        df = load_data_sync(lottery_type)
+        num_red, num_blue = positions * DIGIT_RANGE, 0
+        feature_cols = digit_feature_cols(lottery_type)
+        target_cols = digit_target_cols(lottery_type)
+        # 数字型彩种每位只预测 1 个数字，选号数 = 位数
+        red_pick, blue_pick = positions, 0
+    elif lottery_type == 'ssq':
         df = load_ssq_data_sync()
         num_red, num_blue = SSQ_RED_RANGE, SSQ_BLUE_RANGE
         feature_cols = SSQ_FEATURE_COLS
@@ -248,11 +335,11 @@ def train_lottery_model(lottery_type, epochs=50, batch_size=32, seq_len=30, lr=1
 
     logger.info(f"✅ 数据加载完成，共 {len(df)} 条，特征 {feature_dim} 维，目标 {target_dim} 维，seq_len={seq_len}")
 
-    # ---------- 2. 提取原始特征与 multi-hot 目标（暂不标准化） ----------
+    # ---------- 3. 提取原始特征与 multi-hot 目标（暂不标准化） ----------
     features = df[feature_cols].fillna(0).values.astype(np.float32)  # (N, feature_dim)
     targets = df[target_cols].values.astype(np.float32)              # (N, target_dim) 0/1
 
-    # ---------- 3. 构造序列样本（特征窗口 + 历史 multi-hot 窗口） ----------
+    # ---------- 4. 构造序列样本（特征窗口 + 历史 multi-hot 窗口） ----------
     X_feat, X_tgt, y = [], [], []
     # forward: f(y_t, y_{t-1}, ..., y_{t-L+1}) → y_{t+1}
     # backward: f(y_{t+1}, y_{t+2}, ..., y_{t+L}) → y_t（用"未来"的窗口回推当前）
@@ -269,7 +356,7 @@ def train_lottery_model(lottery_type, epochs=50, batch_size=32, seq_len=30, lr=1
     X_tgt = np.asarray(X_tgt, dtype=np.float32)     # (S, seq_len, target_dim)
     y = np.asarray(y, dtype=np.float32)             # (S, target_dim)
 
-    # ---------- 4. 按时间切分训练 / 验证集 ----------
+    # ---------- 5. 按时间切分训练 / 验证集 ----------
     total_samples = len(X_feat)
     val_count = max(1, int(total_samples * val_ratio))
     train_count = total_samples - val_count
@@ -289,33 +376,59 @@ def train_lottery_model(lottery_type, epochs=50, batch_size=32, seq_len=30, lr=1
     use_cuda = torch.cuda.is_available()
     device = torch.device(settings.DEVICE if use_cuda else "cpu")
 
+    # 整库张量大小 ≈ (训练样本 + 验证样本) × seq_len × 输入维度 × 4 字节
+    est_bytes = (X_train.shape[0] + X_val.shape[0]) * seq_len * input_dim * 4
+    free_bytes = _free_vram_mb() * 1024 * 1024 if use_cuda else 0.0
+    # 只有整库张量不超过可用显存的 60% 才一次性搬上卡，其余留给模型/优化器/激活值
+    on_gpu = use_cuda and est_bytes <= free_bytes * 0.6
     if use_cuda:
-        # 数据集小（数百 MB），一次性移入 GPU，消除每批次 H2D 传输
-        X_train_g = torch.tensor(X_train, dtype=torch.float32, device=device)
-        y_train_g = torch.tensor(y_train, dtype=torch.float32, device=device)
-        X_val_g = torch.tensor(X_val, dtype=torch.float32, device=device)
-        y_val_g = torch.tensor(y_val, dtype=torch.float32, device=device)
-    else:
-        X_train_g = torch.tensor(X_train, dtype=torch.float32)
-        y_train_g = torch.tensor(y_train, dtype=torch.float32)
-        X_val_g = torch.tensor(X_val, dtype=torch.float32)
-        y_val_g = torch.tensor(y_val, dtype=torch.float32)
+        logger.info(
+            f"🧠 数据放置：{'整库上卡' if on_gpu else '驻留内存+按批搬运'}"
+            f"（估算 {est_bytes / 1024 ** 3:.2f}GB / 可用 {free_bytes / 1024 ** 3:.2f}GB）")
 
-    # ---------- 5. 初始化分类模型 ----------
+    # 分批搬运时数据留在内存；不做 pin_memory（大张量 pin 会额外占用锁页内存，
+    # 且部分环境下直接触发 CUDA OOM，按批 to(device) 已足够）
+    target_device = device if on_gpu else torch.device("cpu")
+
+    def _make_tensor(arr):
+        return torch.tensor(arr, dtype=torch.float32, device=target_device)
+
+    X_train_g = _make_tensor(X_train)
+    y_train_g = _make_tensor(y_train)
+    X_val_g = _make_tensor(X_val)
+    y_val_g = _make_tensor(y_val)
+
+    # ---------- 6. 初始化分类模型 ----------
     # 长序列显存规划：micro-batch 自适应 + 梯度累积保持等效 batch + 必要时开梯度检查点
     micro_bs, accum_steps, grad_ckpt = _plan_batch_strategy(
-        batch_size, seq_len, DEFAULT_D_MODEL, DEFAULT_NHEAD, DEFAULT_NUM_LAYERS)
+        batch_size, seq_len, DEFAULT_D_MODEL, DEFAULT_NHEAD, DEFAULT_NUM_LAYERS,
+        input_dim=input_dim)
+    # 验证阶段原先硬编码 batch_size=512，seq_len=4096 时单批输入就达数百 MB，
+    # 是长序列 CUDA OOM 的主要来源；与训练 micro-batch 对齐后可复用同一显存预算。
+    eval_bs = max(1, min(512, micro_bs))
 
-    model = LotteryClassifier(
-        input_dim=input_dim,
-        d_model=DEFAULT_D_MODEL,
-        nhead=DEFAULT_NHEAD,
-        num_layers=DEFAULT_NUM_LAYERS,
-        num_red=num_red,
-        num_blue=num_blue,
-        dropout=DEFAULT_DROPOUT,
-        grad_checkpoint=grad_ckpt,
-    )
+    if is_digit_game:
+        model = DigitClassifier(
+            input_dim=input_dim,
+            d_model=DEFAULT_D_MODEL,
+            nhead=DEFAULT_NHEAD,
+            num_layers=DEFAULT_NUM_LAYERS,
+            num_positions=positions,
+            dropout=DEFAULT_DROPOUT,
+            grad_checkpoint=grad_ckpt,
+            digit_range=DIGIT_RANGE,
+        )
+    else:
+        model = LotteryClassifier(
+            input_dim=input_dim,
+            d_model=DEFAULT_D_MODEL,
+            nhead=DEFAULT_NHEAD,
+            num_layers=DEFAULT_NUM_LAYERS,
+            num_red=num_red,
+            num_blue=num_blue,
+            dropout=DEFAULT_DROPOUT,
+            grad_checkpoint=grad_ckpt,
+        )
 
     model.to(device)
     logger.info(f"💻 训练设备: {device}，参数量: {sum(p.numel() for p in model.parameters() if p.requires_grad):,}")
@@ -325,9 +438,13 @@ def train_lottery_model(lottery_type, epochs=50, batch_size=32, seq_len=30, lr=1
         f"梯度检查点={'开' if grad_ckpt else '关'}，可用显存 {_free_vram_mb():.0f}MB")
 
     # 正样本权重补偿：按各彩种实际每注号码个数计算正负比例（ssq 红6蓝1 / dlt 前5后2）
+    # 数字型彩种每位 10 类只中 1 个，同类公式得到 pos_weight=9，blue 段为空不参与拼接
     red_pos_weight = torch.full((num_red,), (num_red - red_pick) / red_pick, device=device)
-    blue_pos_weight = torch.full((num_blue,), (num_blue - blue_pick) / blue_pick, device=device)
-    pos_weight = torch.cat([red_pos_weight, blue_pos_weight])
+    if num_blue > 0:
+        blue_pos_weight = torch.full((num_blue,), (num_blue - blue_pick) / blue_pick, device=device)
+        pos_weight = torch.cat([red_pos_weight, blue_pos_weight])
+    else:
+        pos_weight = red_pos_weight
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=DEFAULT_WEIGHT_DECAY)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
@@ -335,7 +452,7 @@ def train_lottery_model(lottery_type, epochs=50, batch_size=32, seq_len=30, lr=1
     criterion = nn.BCEWithLogitsLoss(pos_weight=pos_weight, reduction='none')
     scaler_amp = torch.amp.GradScaler('cuda', enabled=use_cuda)  # fp16 混合精度
 
-    # ---------- 5.5 错误样本加权（P1 自我学习闭环） ----------
+    # ---------- 6.5 错误样本加权（P1 自我学习闭环） ----------
     # 困难期次（Top-K 模型平均命中率 < 0.3）的训练样本权重 2.0，其他 1.0
     # 验证集不加权，仅训练集加权；困难期次映射：df 行号 t → 训练样本索引 t - seq_len
     sample_weights = None
@@ -351,7 +468,8 @@ def train_lottery_model(lottery_type, epochs=50, batch_size=32, seq_len=30, lr=1
                     weights_arr[j] = 2.0
                     n_hard += 1
             if n_hard > 0:
-                sample_weights = torch.tensor(weights_arr, device=device)
+                # 权重留在 CPU：按批随 idx 取用，避免额外占用显存
+                sample_weights = torch.tensor(weights_arr)
                 logger.info(f"⚖️ 错误样本加权：困难期次 {len(hard_periods)} 个，"
                             f"训练集命中 {n_hard} 个（权重 2.0），其余 1.0")
             else:
@@ -359,7 +477,7 @@ def train_lottery_model(lottery_type, epochs=50, batch_size=32, seq_len=30, lr=1
     except Exception:
         logger.warning("获取困难期次失败，本次不加权", exc_info=True)
 
-    # ---------- 5.6 弱点号码加权（P3 弱点强化） ----------
+    # ---------- 6.6 弱点号码加权（P3 弱点强化） ----------
     # 经常被 Top-K 模型漏掉的号码，训练时对这些列 loss 乘 2.0
     # class_weights: (target_dim,)，弱点号码=2.0，其他=1.0
     class_weights = None
@@ -381,7 +499,17 @@ def train_lottery_model(lottery_type, epochs=50, batch_size=32, seq_len=30, lr=1
     except Exception:
         logger.warning("获取弱点号码失败，本次不加权", exc_info=True)
 
-    # ---------- 6. 训练循环 ----------
+    # ---------- 7. 训练循环 ----------
+    def _run_eval():
+        """按彩种选择验证口径：数字型每位取 argmax，选号型取 Top-K 命中率"""
+        if is_digit_game:
+            return _eval_digit_one_pass(
+                model, X_val_g, y_val_g, criterion, positions,
+                batch_size=eval_bs, device=device)
+        return _eval_one_pass(
+            model, X_val_g, y_val_g, criterion, num_red, num_blue, red_pick, blue_pick,
+            batch_size=eval_bs, device=device)
+
     # Best Model 依据：验证集综合命中率（而非 BCE loss），因为彩票场景 loss 低 ≠ 命中高
     best_val_loss = float('inf')
     best_epoch = 0
@@ -398,11 +526,13 @@ def train_lottery_model(lottery_type, epochs=50, batch_size=32, seq_len=30, lr=1
         model.train()
         total_train = 0.0
         n_micro = 0
-        perm = torch.randperm(n_train, device=device)
+        perm = torch.randperm(n_train)
         optimizer.zero_grad(set_to_none=True)
         for start in range(0, n_train, micro_bs):
             idx = perm[start:start + micro_bs]
-            batch_x, batch_y = X_train_g[idx], y_train_g[idx]
+            # 数据可能驻留 CPU，按 micro-batch 搬到 device；已在 device 上时 to() 为空操作
+            batch_x = X_train_g[idx].to(device, non_blocking=True)
+            batch_y = y_train_g[idx].to(device, non_blocking=True)
             with torch.autocast(device_type='cuda', dtype=torch.float16, enabled=use_cuda):
                 logits = model(batch_x)
                 if sample_weights is not None or class_weights is not None:
@@ -412,7 +542,7 @@ def train_lottery_model(lottery_type, epochs=50, batch_size=32, seq_len=30, lr=1
                         per_elem = per_elem * class_weights  # (B, C) * (C,)
                     loss_per_sample = per_elem.mean(dim=1)  # (B,)
                     if sample_weights is not None:
-                        w = sample_weights[idx]
+                        w = sample_weights[idx].to(device)
                         loss = (loss_per_sample * w).sum() / w.sum()
                     else:
                         loss = loss_per_sample.mean()
@@ -438,10 +568,7 @@ def train_lottery_model(lottery_type, epochs=50, batch_size=32, seq_len=30, lr=1
         train_loss = total_train / max(n_micro, 1)
 
         # ---- 验证：单遍同时算 val_loss + 命中率（GPU 向量化） ----
-        val_loss, r_hit, b_hit, t_hit = _eval_one_pass(
-            model, X_val_g, y_val_g, criterion, num_red, num_blue,
-            red_pick, blue_pick
-        )
+        val_loss, r_hit, b_hit, t_hit = _run_eval()
         history['hit_rate'].append({'epoch': epoch + 1, 'red': r_hit, 'blue': b_hit, 'total': t_hit})
 
         scheduler.step()
@@ -477,18 +604,28 @@ def train_lottery_model(lottery_type, epochs=50, batch_size=32, seq_len=30, lr=1
         logger.info(f"✅ 已恢复最佳模型权重（epoch {best_epoch}，命中率={best_hit_rate:.1%}，val_loss={best_val_loss_at_best:.6f}）")
 
     # 最终命中率评估（单遍 GPU 向量化）
-    _, r_hit, b_hit, t_hit = _eval_one_pass(
-        model, X_val_g, y_val_g, criterion, num_red, num_blue,
-        red_pick, blue_pick
-    )
-    logger.info(f"🎯 最终命中率：红球 {r_hit:.1%} / 蓝球 {b_hit:.1%} / 综合 {t_hit:.1%}")
+    _, r_hit, b_hit, t_hit = _run_eval()
+    logger.info(f"🎯 最终命中率：主段 {r_hit:.1%} / 次段 {b_hit:.1%} / 综合 {t_hit:.1%}")
+
+    # 随机基线对照：公平独立开奖下期望命中率等于基线，差距需超过 ±1.96σ 才显著
+    try:
+        from .backtest_service import get_random_baseline, hit_rate_interval
+        base = get_random_baseline(lottery_type)
+        n_val = max(1, len(y_val))
+        ci = hit_rate_interval(t_hit, n_val)
+        logger.info(
+            f"📏 随机基线对照：主段 {base['red']:.1%} / 次段 {base['blue']:.1%} / 综合 {base['total']:.1%}"
+            f"（{base['note']}）；本次综合 {t_hit:.1%}，95% 区间 {ci['low']:.1%}~{ci['high']:.1%}"
+            f"（{n_val} 期，±{1.96 * ci['std_err']:.1%}）")
+    except Exception:
+        logger.warning("随机基线对照计算失败", exc_info=True)
 
     # 释放 GPU 显存中的训练数据
     del X_train_g, y_train_g, X_val_g, y_val_g
     if use_cuda:
         torch.cuda.empty_cache()
 
-    # ---------- 7. 保存模型、标准化器、元信息 ----------
+    # ---------- 8. 保存模型、标准化器、元信息 ----------
     base_dir = settings.MODEL_SAVE_DIR
     save_dir = os.path.join(base_dir, lottery_type)
     os.makedirs(save_dir, exist_ok=True)
@@ -524,6 +661,8 @@ def train_lottery_model(lottery_type, epochs=50, batch_size=32, seq_len=30, lr=1
         "output_dim": output_dim,
         "num_red": num_red,
         "num_blue": num_blue,
+        "family": family,                    # numeric=选号型  digit=数字型
+        "num_positions": positions,          # 数字型彩种位数（选号型为 0）
         "best_epoch": best_epoch,
         "best_val_loss": float(best_val_loss_at_best),
         "best_hit_rate": float(best_hit_rate),
@@ -584,15 +723,7 @@ def train_lottery_model(lottery_type, epochs=50, batch_size=32, seq_len=30, lr=1
     }
     logger.info(f"📊 训练结果: {result}")
 
-    # 保留所有训练的模型，不再清理（用户要求保留全部训练成果）
-    # cleanup_old_models 已增强 low_score_threshold 参数，需要时取消下方注释即可启用
-    # try:
-    #     cleaned = cleanup_old_models(lottery_type, low_score_threshold=0.05)
-    #     if cleaned["deleted"]:
-    #         logger.info(f"🧹 清理模型 {len(cleaned['deleted'])} 个，删除三件套文件 "
-    #                     f"{3 * len(cleaned['deleted'])} 个")
-    # except Exception:
-    #     logger.warning("模型磁盘清理失败（不影响训练结果）", exc_info=True)
+    # 保留所有训练的模型，不做磁盘清理
 
     return result
 
@@ -621,8 +752,6 @@ def cleanup_old_models(lottery_type: str, keep_latest: int = None,
     from sqlalchemy import select, func
     from app.core.database import SyncSessionLocal
     from app.models.model_score import ModelScore
-    from app.models.ssq_history import SSQHistory
-    from app.models.dlt_history import DLTHistory
 
     keep_latest = keep_latest or settings.MODEL_KEEP_LATEST
     keep_top_scored = keep_top_scored or settings.MODEL_KEEP_TOP_SCORED
@@ -639,7 +768,7 @@ def cleanup_old_models(lottery_type: str, keep_latest: int = None,
     # （开奖结果导入后训练的模型都算本期，避免裁剪本期训练成果）
     period_start_ts = 0
     try:
-        hist_model = SSQHistory if lottery_type == 'ssq' else DLTHistory
+        hist_model = history_model(lottery_type)
         with SyncSessionLocal() as session:
             last_draw = session.execute(
                 select(func.max(hist_model.draw_date))
@@ -705,5 +834,26 @@ def cleanup_old_models(lottery_type: str, keep_latest: int = None,
             except OSError:
                 logger.warning("删除模型文件失败: %s", target)
         deleted.append(name)
+
+    # 同步删除对应回测评分，避免榜单残留指向已删模型的孤儿记录
+    if deleted:
+        try:
+            from sqlalchemy import delete as sa_delete
+            with SyncSessionLocal() as session:
+                session.execute(
+                    sa_delete(ModelScore).where(
+                        ModelScore.lottery_type == lottery_type,
+                        ModelScore.model_name.in_(deleted),
+                    )
+                )
+                session.commit()
+        except Exception:
+            logger.warning("清理已删模型评分失败", exc_info=True)
+        # 通知懒清理缓存立即失效
+        try:
+            from .backtest_service import _ORPHAN_PURGE_CACHE
+            _ORPHAN_PURGE_CACHE.pop(lottery_type, None)
+        except Exception:
+            pass
 
     return {"deleted": deleted}

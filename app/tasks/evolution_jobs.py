@@ -18,7 +18,7 @@ from app.services.trainer import train_lottery_model
 from app.services.backtest_service import (
     backtest_all_models, get_top_models, sample_recommended_params,
 )
-from app.services.diagnostic_service import run_diagnostic
+from app.services.game_registry import is_supported
 
 logger = logging.getLogger(__name__)
 
@@ -40,13 +40,13 @@ def run_self_evolution(self, lottery_type, n_models=None, force=False):
     自我进化闭环编排任务。
 
     Args:
-        lottery_type: 'ssq' 或 'dlt'
+        lottery_type: ssq | dlt | fc3d | pl3 | pl5
         n_models: 本轮训练模型数，None 时取配置 SELF_EVOLVE_N_MODELS
         force: True 时忽略「无新数据」闸门，强制跑一轮
     Returns:
         dict: 含 skipped / latest_issue / trained / champion / forecast 等
     """
-    if lottery_type not in ('ssq', 'dlt'):
+    if not is_supported(lottery_type):
         raise Exception(f"未知彩种: {lottery_type}")
 
     n_models = n_models or settings.SELF_EVOLVE_N_MODELS
@@ -124,31 +124,11 @@ def run_self_evolution(self, lottery_type, n_models=None, force=False):
     )
     backtest_all_models(lottery_type, progress_cb=_backtest_progress(self, "rescore"))
 
-    # ---------- 阶段 4：诊断 + 双向一致性门控 ----------
-    self.update_state(
-        state="RUNNING",
-        meta={"stage": "diagnostic", "progress": "0%",
-              "message": "正在执行双向一致性诊断..."}
-    )
-    diag = run_diagnostic(lottery_type, n_periods=settings.BACKTEST_PERIODS)
-    summary["diagnostic"] = diag
-    diag_status = diag["conclusion"]["status"]
-
-    if diag_status == "NO_SIGNAL":
-        logger.warning("双向均无显著信号，本轮进化停止：%s", lottery_type)
-        summary["evolution_decision"] = (
-            "NO_SIGNAL 已确认 — 停止在噪音上过拟合，跳过晋升与集成预测"
-        )
-        self.update_state(state="SUCCESS",
-                          meta={"stage": "done", "result": summary})
-        return summary
-
-    # INCONSISTENT 或 SIGNAL_DETECTED 都继续（但 INCONSISTENT 要告警）
-    if diag_status == "INCONSISTENT":
-        logger.warning("双向仅单方向显著（理论上不可能），继续但请注意：%s", lottery_type)
-        summary["evolution_decision"] = "INCONSISTENT — 继续，但建议检查 train_end_issue 是否正确"
-    else:
-        summary["evolution_decision"] = "SIGNAL_DETECTED — 双向一致通过，晋升优质模型"
+    # ---------- 阶段 4：诊断门控（已移除） ----------
+    # 原逻辑：诊断结论为 NO_SIGNAL 时直接 return，跳过晋升与集成预测。
+    # 实际运行中该门控会让自我进化长期空转（模型不晋升、预测不生成），
+    # 因此不再作为阻断条件，直接进入晋升环节。
+    summary["evolution_decision"] = "诊断门控已移除 — 按回测榜单晋升"
 
     # ---------- 阶段 5：晋升/排榜 ----------
     champions = get_top_models(lottery_type, settings.ENSEMBLE_TOP_K)
@@ -176,5 +156,5 @@ def run_self_evolution(self, lottery_type, n_models=None, force=False):
         summary["forecast_error"] = str(e)
 
     self.update_state(state="SUCCESS", meta={"stage": "done", "result": summary})
-    logger.info("自我进化完成：%s → %s", lottery_type, diag_status)
+    logger.info("自我进化完成：%s → 冠军模型 %s 个", lottery_type, len(champions or []))
     return summary

@@ -15,9 +15,7 @@
   当期所有预测的号码频率统计 → 可按 quality_score 加权 → Top-8 红 + Top-2 蓝。
   如果某类号码预测数不够，会补随机号码（保底逻辑）。
 """
-import asyncio
 import logging
-import random
 from collections import Counter
 from datetime import date
 from itertools import combinations
@@ -43,26 +41,21 @@ MAX_BET_COUNT_PER_PATTERN = None
 
 # 双色球：pick_red=6, pick_blue=1
 # 号码池上限：max_red_pool=12, max_blue_pool=4
-# 最大档位 12+4 → C(12,6)×C(4,1)=924×4=3696 注 ¥7392
+# 常用档位保留到 10+2 → C(10,6)×C(2,1)=210×2=420 注 ¥840
 SSQ_PATTERNS = [
-    (7, 1, "7+1"), (7, 2, "7+2"), (7, 3, "7+3"), (7, 4, "7+4"),
-    (8, 1, "8+1"), (8, 2, "8+2"), (8, 3, "8+3"), (8, 4, "8+4"),
-    (9, 1, "9+1"), (9, 2, "9+2"), (9, 3, "9+3"), (9, 4, "9+4"),
-    (10, 1, "10+1"), (10, 2, "10+2"), (10, 3, "10+3"), (10, 4, "10+4"),
-    (11, 1, "11+1"), (11, 2, "11+2"), (11, 3, "11+3"), (11, 4, "11+4"),
-    (12, 1, "12+1"), (12, 2, "12+2"), (12, 3, "12+3"), (12, 4, "12+4"),
+    (7, 1, "7+1"), (7, 2, "7+2"),
+    (8, 1, "8+1"), (8, 2, "8+2"),
+    (9, 1, "9+1"), (9, 2, "9+2"),
+    (10, 1, "10+1"), (10, 2, "10+2"),
 ]
 
 # 大乐透：pick_red=5, pick_blue=2
 # 号码池上限：max_red_pool=11, max_blue_pool=4
-# 最大档位 11+4 → C(11,5)×C(4,2)=462×6=2772 注 ¥5544
+# 常用档位保留到 8+3 → C(8,5)×C(3,2)=56×3=168 注 ¥336
 DLT_PATTERNS = [
-    (6, 2, "6+2"), (6, 3, "6+3"), (6, 4, "6+4"),
-    (7, 2, "7+2"), (7, 3, "7+3"), (7, 4, "7+4"),
-    (8, 2, "8+2"), (8, 3, "8+3"), (8, 4, "8+4"),
-    (9, 2, "9+2"), (9, 3, "9+3"), (9, 4, "9+4"),
-    (10, 2, "10+2"), (10, 3, "10+3"), (10, 4, "10+4"),
-    (11, 2, "11+2"), (11, 3, "11+3"), (11, 4, "11+4"),
+    (6, 2, "6+2"), (6, 3, "6+3"),
+    (7, 2, "7+2"), (7, 3, "7+3"),
+    (8, 2, "8+2"), (8, 3, "8+3"),
 ]
 
 PATTERNS_BY_LOTTERY = {
@@ -180,44 +173,6 @@ async def _load_recent_history_draws(
         if reds:
             draws.append({"red": sorted(reds), "blue": sorted(blues)})
     return draws
-
-
-# ============ 号码池选取（保留用于兼容，但 generate_fushi 不再直接用） ============
-
-async def _build_number_pool(
-    lottery_type: str,
-    target_date: date,
-    top_red: int = 8,
-    top_blue: int = 2,
-    use_quality_weight: bool = True,
-) -> Optional[dict]:
-    """
-    【兼容旧逻辑】基于频率分数取 Top-N 作为号码池。
-    新的 generate_fushi 直接走 GA 优化，不再调用本函数。
-    """
-    score_data = await _compute_freq_scores(lottery_type, target_date, use_quality_weight)
-    if score_data is None:
-        return None
-    cfg = LOTTERY_CONFIG[lottery_type]
-    red_sorted = sorted(score_data["red_scores"].keys(),
-                        key=lambda x: score_data["red_scores"][x], reverse=True)
-    blue_sorted = sorted(score_data["blue_scores"].keys(),
-                         key=lambda x: score_data["blue_scores"][x], reverse=True)
-
-    def _fill(nums, target, n_max):
-        seen = set(nums)
-        while len(nums) < target:
-            candidate = random.randint(1, n_max)
-            if candidate not in seen:
-                nums.append(candidate); seen.add(candidate)
-        return sorted(nums[:target])
-
-    return {
-        "red": _fill(red_sorted, top_red, cfg["red_max"]),
-        "blue": _fill(blue_sorted, top_blue, cfg["blue_max"]),
-        "freq_support": score_data["freq_support"],
-        "quality_avg": score_data["quality_avg"],
-    }
 
 
 # ============ 复试展开 ============
@@ -426,11 +381,15 @@ async def list_fushi(lottery_type: str, forecast_date: Optional[date] = None,
         if not target_dates:
             return []
 
+        # 只返回当前档位矩阵内的方案（历史遗留的超大档位已停用，不再展示）
+        allowed_patterns = [p[2] for p in PATTERNS_BY_LOTTERY.get(lottery_type, [])]
+
         rows = (await db.execute(
             select(HitAnalysis)
             .where(
                 HitAnalysis.lottery_type == lottery_type,
                 HitAnalysis.forecast_date.in_(target_dates),
+                HitAnalysis.pattern.in_(allowed_patterns),
             )
             .order_by(HitAnalysis.forecast_date.desc(), HitAnalysis.bet_count.asc())
         )).scalars().all()
@@ -595,10 +554,13 @@ async def evaluate_fushi_history(lottery_type: str, issue_or_date) -> dict:
             red_win = set(red_win)
             blue_win = set(blue_win)
 
+        # 只评估当前启用档位，历史遗留的超大档位跳过
+        allowed_patterns = [p[2] for p in PATTERNS_BY_LOTTERY.get(lottery_type, [])]
         rows = (await db.execute(
             select(HitAnalysis).where(
                 HitAnalysis.lottery_type == lottery_type,
                 HitAnalysis.forecast_date == hist.draw_date,
+                HitAnalysis.pattern.in_(allowed_patterns),
             )
         )).scalars().all()
         draw_date = hist.draw_date

@@ -27,13 +27,17 @@ from app.models.dlt_forecast import DLTForecast
 from app.models.ssq_forecast import SSQForecast
 from app.services.analysis_service import get_next_draw_date, is_draw_day
 from .data_loader import (
-    load_ssq_data, load_dlt_data,
+    load_data,
     SSQ_FEATURE_COLS, SSQ_TARGET_COLS,
     DLT_FEATURE_COLS, DLT_TARGET_COLS,
     SSQ_RED_RANGE, SSQ_BLUE_RANGE,
     DLT_FRONT_RANGE, DLT_BACK_RANGE,
+    digit_feature_cols, digit_target_cols,
 )
-from .transformer_model import LotteryClassifier
+from .game_registry import (
+    DIGIT_RANGE, digit_columns, forecast_model, get_game, is_digit,
+)
+from .transformer_model import DigitClassifier, LotteryClassifier
 
 # 推理服务进程（FastAPI）内每个推理只跑单线程，靠 16 路 worker 并发吃满 CPU；
 # 否则多个推理各自占满全部核会造成线程超订。注意：训练在独立 Celery 进程，
@@ -150,14 +154,31 @@ def _load_scaler_cached(scaler_path: str):
 def _lottery_config(lottery_type):
     """
     返回彩种的数据加载与号码规则配置。
+
+    family 决定推理口径：
+    - numeric：multi-hot 概率 → 红/蓝 Top-K 选号
+    - digit：每位 10 类概率 → 每位 argmax 取一个数字
     """
+    game = get_game(lottery_type)
+    if is_digit(lottery_type):
+        positions = game["positions"]
+        return {
+            "family": "digit", "positions": positions,
+            "feature_cols": digit_feature_cols(lottery_type),
+            "target_cols": digit_target_cols(lottery_type),
+            "num_red": positions * DIGIT_RANGE, "num_blue": 0,
+            "red_pick": positions, "blue_pick": 0,
+            "red_upper": DIGIT_RANGE, "blue_upper": 0,
+        }
     if lottery_type == 'ssq':
         return {
+            "family": "numeric",
             "feature_cols": SSQ_FEATURE_COLS, "target_cols": SSQ_TARGET_COLS,
             "num_red": SSQ_RED_RANGE, "num_blue": SSQ_BLUE_RANGE,
             "red_pick": 6, "blue_pick": 1, "red_upper": 33, "blue_upper": 16,
         }
     return {
+        "family": "numeric",
         "feature_cols": DLT_FEATURE_COLS, "target_cols": DLT_TARGET_COLS,
         "num_red": DLT_FRONT_RANGE, "num_blue": DLT_BACK_RANGE,
         "red_pick": 5, "blue_pick": 2, "red_upper": 35, "blue_upper": 12,
@@ -193,6 +214,9 @@ def _infer_sync(lottery_type, model_name, df, cfg):
     单模型同步推理（CPU 密集，供 asyncio.to_thread 在线程池并行调用）。
     不访问数据库，返回选号与质量评分。
     """
+    if cfg.get("family") == "digit":
+        return _infer_digit_sync(lottery_type, model_name, df, cfg)
+
     save_dir, model_path, scaler_path, model_file = _resolve_model_paths(lottery_type, model_name)
     feature_cols, target_cols = cfg["feature_cols"], cfg["target_cols"]
     num_red, num_blue = cfg["num_red"], cfg["num_blue"]
@@ -202,6 +226,9 @@ def _infer_sync(lottery_type, model_name, df, cfg):
     meta = _load_meta(save_dir, lottery_type, model_file)
     if meta.get("model_type", "regression") != "classifier":
         raise RuntimeError("检测到旧版回归模型，请删除旧模型文件后重新训练")
+    # backward 模型用未来窗口训练，仅允许历史回测展示，禁止进入实盘预测
+    if meta.get("direction", "forward") != "forward":
+        raise ValueError("backward 方向模型不可用于实盘预测，仅用于历史回测")
 
     feature_dim = len(feature_cols)
     seq_len = meta.get("pred_seq_len", 30)
@@ -251,6 +278,79 @@ def _infer_sync(lottery_type, model_name, df, cfg):
     return {"red": reds, "blue": blues, "quality_score": quality_score, "model_name": model_file}
 
 
+def _load_digit_model_cached(model_path: str, meta: dict, num_positions: int, input_dim_fallback: int):
+    """加载数字型彩种模型（带 LRU 缓存，与选号型共用缓存表，key 含文件路径+mtime）"""
+    key = (model_path, os.path.getmtime(model_path))
+    cached = _MODEL_CACHE.get(key)
+    if cached is not None:
+        _MODEL_CACHE.move_to_end(key)
+        return cached
+
+    with _CACHE_LOCK:
+        cached = _MODEL_CACHE.get(key)
+        if cached is not None:
+            _MODEL_CACHE.move_to_end(key)
+            return cached
+        model = DigitClassifier(
+            input_dim=meta.get("input_dim", input_dim_fallback),
+            d_model=meta.get("d_model", 128),
+            nhead=meta.get("nhead", 4),
+            num_layers=meta.get("num_layers", 3),
+            num_positions=num_positions,
+            dropout=meta.get("dropout", 0.15),
+            digit_range=DIGIT_RANGE,
+        )
+        model.load_state_dict(torch.load(model_path, map_location='cpu', weights_only=False))
+        model.eval()
+        _MODEL_CACHE[key] = model
+        while len(_MODEL_CACHE) > _MODEL_CACHE_MAX:
+            _MODEL_CACHE.popitem(last=False)
+        return model
+
+
+def _infer_digit_sync(lottery_type, model_name, df, cfg):
+    """
+    数字型彩种单模型同步推理：每位 10 类概率取 argmax，得到一位数字。
+    返回结构与选号型保持一致（red 存放各位数字，blue 恒为空）。
+    """
+    save_dir, model_path, scaler_path, model_file = _resolve_model_paths(lottery_type, model_name)
+    feature_cols = cfg["feature_cols"]
+    positions = cfg["positions"]
+    feature_dim = len(feature_cols)
+
+    meta = _load_meta(save_dir, lottery_type, model_file)
+    if meta.get("model_type", "regression") != "classifier":
+        raise RuntimeError("检测到旧版回归模型，请删除旧模型文件后重新训练")
+    # backward 模型用未来窗口训练，仅允许历史回测展示，禁止进入实盘预测
+    if meta.get("direction", "forward") != "forward":
+        raise ValueError("backward 方向模型不可用于实盘预测，仅用于历史回测")
+
+    seq_len = int(meta.get("pred_seq_len", 30))
+    last_seq = df.values[-seq_len:]
+    features = last_seq[:, :feature_dim].astype(np.float32)
+    targets_raw = last_seq[:, feature_dim:].astype(np.float32)
+
+    scaler = _load_scaler_cached(scaler_path)
+    scaled_features = scaler.transform(features)
+    scaled_seq = np.concatenate([scaled_features, targets_raw], axis=1)
+    input_tensor = torch.tensor(scaled_seq, dtype=torch.float32).unsqueeze(0)
+
+    input_dim = meta.get("input_dim", feature_dim + len(cfg["target_cols"]))
+    model = _load_digit_model_cached(model_path, meta, positions, input_dim)
+
+    with torch.no_grad():
+        logits = model(input_tensor).squeeze(0).numpy()
+    probs = 1.0 / (1.0 + np.exp(-logits))
+    grid = probs.reshape(positions, DIGIT_RANGE)
+
+    # 每位取概率最大的数字（确定性，与训练验证/回测口径一致）
+    digits = [int(np.argmax(row)) for row in grid]
+    avg_prob = float(np.mean([grid[p][digits[p]] for p in range(positions)]))
+    quality_score = round(float(np.clip(avg_prob, 0, 1) * 0.9 + 0.1), 3)
+
+    return {"red": digits, "blue": [], "quality_score": quality_score, "model_name": model_file}
+
+
 def _get_target_date(lottery_type):
     """
     计算预测对应的目标开奖日期。
@@ -266,10 +366,15 @@ def _get_target_date(lottery_type):
 
 def _apply_numbers(row, reds, blues, qs, lottery_type):
     """把号码与评分写入一行 forecast（更新已存在行时复用，避免赋值逻辑重复）"""
+    row.quality_score = qs
+    if is_digit(lottery_type):
+        # 数字型彩种：red 存放各位数字（0~9），无需蓝球字段
+        for col, value in zip(digit_columns(lottery_type), reds):
+            setattr(row, col, int(value))
+        return
     row.red_one, row.red_two, row.red_three = reds[0], reds[1], reds[2]
     row.red_four, row.red_five = reds[3], reds[4]
     row.blue_one = blues[0]
-    row.quality_score = qs
     if lottery_type == 'ssq':
         row.red_six = reds[5]
     else:
@@ -281,7 +386,7 @@ async def _bulk_upsert_forecasts(lottery_type, target_date, items):
     批量 upsert 预测记录：一次查询目标日期全部已有记录，内存匹配后批量插入/更新，单次 commit。
     避免逐条 SELECT 造成的 N 次数据库往返。返回 {model_name: "插入"/"更新"}。
     """
-    model_cls = SSQForecast if lottery_type == 'ssq' else DLTForecast
+    model_cls = forecast_model(lottery_type)
     actions = {}
     async with AsyncSessionLocal() as db:
         rows = (await db.execute(
@@ -297,7 +402,14 @@ async def _bulk_upsert_forecasts(lottery_type, target_date, items):
                 _apply_numbers(row, reds, blues, qs, lottery_type)
                 actions[name] = "更新"
             else:
-                if lottery_type == 'ssq':
+                if is_digit(lottery_type):
+                    digit_values = {
+                        col: int(v) for col, v in zip(digit_columns(lottery_type), reds)}
+                    row = model_cls(
+                        forecast_date=target_date, group_id=1,
+                        model_version=name, model_file=name,
+                        quality_score=qs, **digit_values)
+                elif lottery_type == 'ssq':
                     row = SSQForecast(
                         forecast_date=target_date, group_id=1,
                         red_one=reds[0], red_two=reds[1], red_three=reds[2],
@@ -321,7 +433,7 @@ async def get_prediction(lottery_type, model_version="latest", model_name=None):
     基于分类模型生成预测，保存到预测表。
     """
     cfg = _lottery_config(lottery_type)
-    df = await (load_ssq_data() if lottery_type == 'ssq' else load_dlt_data())
+    df = await load_data(lottery_type)
     if df is None or len(df) < 30:
         raise ValueError(f"数据不足，至少需要 30 条历史数据，当前 {0 if df is None else len(df)} 条")
 
@@ -361,7 +473,7 @@ async def iter_predictions_batch(lottery_type, model_names, max_workers=4):
       出错时：{"type": "error", "error": "..."}
     """
     cfg = _lottery_config(lottery_type)
-    df = await (load_ssq_data() if lottery_type == 'ssq' else load_dlt_data())
+    df = await load_data(lottery_type)
     if df is None or len(df) < 30:
         yield {"type": "error",
                "error": f"数据不足，至少需要 30 条历史数据，当前 {0 if df is None else len(df)} 条"}
@@ -414,6 +526,9 @@ async def iter_predictions_batch(lottery_type, model_names, max_workers=4):
 
 async def _auto_generate_fushi(lottery_type: str, forecast_date: date) -> dict:
     """批量预测入库后自动生成复试方案并写库，失败不影响预测主流程。"""
+    if is_digit(lottery_type):
+        # 数字型彩种为每位独立取号，不存在选号型的「复式」概念，直接跳过
+        return {"skipped": True, "message": "数字型彩种不支持复式方案"}
     try:
         from app.services.fushi_service import generate_fushi
         result = await generate_fushi(lottery_type, forecast_date)

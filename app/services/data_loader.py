@@ -12,12 +12,15 @@
 """
 import numpy as np
 import pandas as pd
-from sqlalchemy import select, func, inspect as sa_inspect
+from sqlalchemy import select, func, inspect as sa_inspect, text
 
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal
 from app.models.dlt_history import DLTHistory
 from app.models.ssq_history import SSQHistory
+from app.services.game_registry import (
+    DIGIT_RANGE, digit_columns, history_model, is_digit,
+)
 
 
 # ==================== 彩种配置 ====================
@@ -72,6 +75,27 @@ DLT_DB_FEATURE_COLS = [
     'sum_diff1', 'special_pattern',
 ]  # 52 列
 
+# 数字型彩种（福彩3D/排列三/排列五）共用同一套数据库特征列：
+# 号码位本身不进特征（由频率特征表达），这里只放统计型字段
+DIGIT_DB_FEATURE_COLS = [
+    'year', 'month', 'quarter', 'weekday',
+    'digit_max', 'digit_min', 'digit_span',
+    'digit_summation', 'digit_summation_tail',
+    'digit_odd_count', 'digit_even_count',
+    'digit_big_count', 'digit_small_count',
+    'digit_prime_count', 'digit_composite_count',
+    'digit_mod0_count', 'digit_mod1_count', 'digit_mod2_count',
+    'digit_unique_count', 'digit_repeat_count',
+    'digit_consecutive_groups', 'digit_consecutive_max_len',
+    'digit_ac_value', 'digit_first_last_sum',
+    'digit_middle_avg', 'digit_std_dev',
+    'repeat_all_flag', 'pattern_type',
+    'total_summation', 'total_odd_count', 'total_even_count',
+    'sum_ma5', 'sum_std5', 'span_ma5', 'ac_ma5', 'odd_ma5',
+    'sum_ma10', 'sum_std10', 'span_ma10', 'ac_ma10', 'odd_ma10',
+    'sum_diff1', 'special_pattern',
+]  # 32 列 + 11 列移动统计 = 43 列
+
 
 # ==================== 特征工程：字符串字段编码 ====================
 def _encode_string_fields(raw: pd.DataFrame, lottery_type: str) -> pd.DataFrame:
@@ -87,6 +111,12 @@ def _encode_string_fields(raw: pd.DataFrame, lottery_type: str) -> pd.DataFrame:
             raw['blue_size'].astype(str).str.lower().eq('big').astype(int)
         )
 
+    # 数字型彩种：形态（豹子/组三/组六、五不同/一对/…）转为整数编码
+    if is_digit(lottery_type):
+        raw['pattern_type'] = pd.factorize(
+            raw['pattern_type'].fillna('未知').astype(str), sort=True
+        )[0]
+
     raw['special_pattern'] = pd.factorize(
         raw['special_pattern'].fillna('NONE').astype(str), sort=True
     )[0]
@@ -101,8 +131,10 @@ def _add_engineered_features(df: pd.DataFrame, lottery_type: str) -> pd.DataFram
 
     if lottery_type == 'ssq':
         sum_col, span_col, ac_col, odd_col = 'red_summation', 'red_span', 'red_ac_value', 'red_odd_count'
-    else:
+    elif lottery_type == 'dlt':
         sum_col, span_col, ac_col, odd_col = 'front_summation', 'front_span', 'front_ac_value', 'front_odd_count'
+    else:
+        sum_col, span_col, ac_col, odd_col = 'digit_summation', 'digit_span', 'digit_ac_value', 'digit_odd_count'
 
     for c in (sum_col, span_col, ac_col, odd_col):
         if c in df.columns:
@@ -165,6 +197,74 @@ def _add_number_frequency_features(raw: pd.DataFrame, lottery_type: str, window:
     return raw
 
 
+# ==================== 特征工程：数字型彩种每位频率 ====================
+def _add_digit_frequency_features(raw: pd.DataFrame, lottery_type: str, window: int = 10) -> pd.DataFrame:
+    """
+    数字型彩种：统计过去 window 期内「每一位上每个数字(0~9)」出现的次数。
+    福彩3D/排列三 → 3 位 × 10 = 30 维；排列五 → 5 位 × 10 = 50 维。
+    与选号型一致，freq 只统计严格早于当前期的窗口，避免把本期结果泄漏进特征。
+    """
+    if raw.empty:
+        return raw
+
+    n = len(raw)
+    cols = digit_columns(lottery_type)
+    hi = np.arange(1, n + 1)
+    lo = np.maximum(hi - window, 0)
+
+    for p, col in enumerate(cols):
+        occ = np.zeros((n, DIGIT_RANGE), dtype=np.float32)
+        if col in raw.columns:
+            v = pd.to_numeric(raw[col], errors='coerce').fillna(-1).astype(int).values
+            valid = (v >= 0) & (v < DIGIT_RANGE)
+            occ[np.arange(n)[valid], v[valid]] += 1.0
+        csum = np.vstack([np.zeros((1, DIGIT_RANGE), dtype=np.float32), np.cumsum(occ, axis=0)])
+        freq = csum[hi] - csum[lo]
+        for k in range(DIGIT_RANGE):
+            raw[f'freq_p{p}_d{k}'] = freq[:, k]
+
+    return raw
+
+
+def _build_digit_targets(raw: pd.DataFrame, lottery_type: str) -> np.ndarray:
+    """
+    数字型彩种目标编码：每一位一个 10 维 one-hot，按位置顺序拼接。
+    福彩3D/排列三 → 30 维；排列五 → 50 维。
+    """
+    n = len(raw)
+    cols = digit_columns(lottery_type)
+    targets = np.zeros((n, len(cols) * DIGIT_RANGE), dtype=np.float32)
+    row_idx = np.arange(n)
+
+    for p, col in enumerate(cols):
+        if col not in raw.columns:
+            continue
+        v = pd.to_numeric(raw[col], errors='coerce').fillna(-1).astype(int).values
+        valid = (v >= 0) & (v < DIGIT_RANGE)
+        targets[row_idx[valid], p * DIGIT_RANGE + v[valid]] = 1.0
+
+    return targets
+
+
+def _build_digit_feature_dataframe(raw: pd.DataFrame, lottery_type: str) -> pd.DataFrame:
+    """数字型彩种：构造特征+目标 DataFrame（列名与 digit_feature_cols / digit_target_cols 对齐）"""
+    for c in ('digit_middle_avg', 'digit_std_dev'):
+        raw[c] = pd.to_numeric(raw[c], errors='coerce').fillna(0).astype(float)
+    raw = _encode_string_fields(raw, lottery_type)
+    raw = _add_engineered_features(raw, lottery_type)
+    raw = _add_digit_frequency_features(raw, lottery_type)
+
+    positions = len(digit_columns(lottery_type))
+    freq_cols = [f'freq_p{p}_d{k}' for p in range(positions) for k in range(DIGIT_RANGE)]
+    select_cols = DIGIT_DB_FEATURE_COLS + freq_cols
+    features = raw[select_cols].fillna(0).values.astype(np.float32)
+
+    targets = _build_digit_targets(raw, lottery_type)
+    data = np.concatenate([features, targets], axis=1)
+    out_cols = digit_feature_cols(lottery_type) + digit_target_cols(lottery_type)
+    return pd.DataFrame(data, columns=out_cols)
+
+
 # ==================== 多标签目标编码 ====================
 def _build_multihot_targets(raw: pd.DataFrame, lottery_type: str) -> np.ndarray:
     """
@@ -211,6 +311,10 @@ def _build_feature_dataframe(raw: pd.DataFrame, lottery_type: str) -> pd.DataFra
         return pd.DataFrame()
 
     raw['weekday'] = pd.to_numeric(raw['weekday'], errors='coerce').fillna(1).astype(int)
+
+    # 数字型彩种走独立分支（每位独立分类，特征/目标维度与选号型完全不同）
+    if is_digit(lottery_type):
+        return _build_digit_feature_dataframe(raw, lottery_type)
 
     if lottery_type == 'ssq':
         for c in ('red_middle_avg', 'red_std_dev'):
@@ -264,7 +368,7 @@ def _cached_features(lottery_type: str, max_issue) -> pd.DataFrame:
 
 # ==================== 异步版本（供 FastAPI 使用） ====================
 async def _get_max_issue_async(lottery_type: str):
-    model = SSQHistory if lottery_type == 'ssq' else DLTHistory
+    model = history_model(lottery_type)
     async with AsyncSessionLocal() as db:
         result = await db.execute(select(func.max(model.issue_num)))
         return result.scalar()
@@ -280,6 +384,11 @@ async def load_dlt_data(limit: int = None) -> pd.DataFrame:
     return await _load_features_async('dlt', limit)
 
 
+async def load_data(lottery_type: str, limit: int = None) -> pd.DataFrame:
+    """异步加载任意彩种历史数据（双色球/大乐透/福彩3D/排列三/排列五）"""
+    return await _load_features_async(lottery_type, limit)
+
+
 async def _load_features_async(lottery_type: str, limit: int = None) -> pd.DataFrame:
     # 全量加载时先查最新期号（单行查询），命中缓存则跳过重建
     if limit is None:
@@ -288,7 +397,7 @@ async def _load_features_async(lottery_type: str, limit: int = None) -> pd.DataF
         if cached is not None:
             return cached
 
-    model = SSQHistory if lottery_type == 'ssq' else DLTHistory
+    model = history_model(lottery_type)
     async with AsyncSessionLocal() as db:
         query = select(model).order_by(model.issue_num)
         if limit:
@@ -308,6 +417,33 @@ async def _load_features_async(lottery_type: str, limit: int = None) -> pd.DataF
 
 
 # ==================== 同步版本（供 Celery 训练使用） ====================
+def _history_table_name(lottery_type: str) -> str:
+    """历史开奖表名（注册表统一维护，避免白名单散落）"""
+    return history_model(lottery_type).__tablename__
+
+
+def get_issue_nums_sync(lottery_type: str) -> list:
+    """
+    同步读取全部期号（升序，int）。
+
+    数字型彩种期号形如 2026349（福彩3D）/ 26349（排列三、排列五），
+    跨年后并非连续整数（如 25365 → 26001），因此回测不能用
+    「最大期号 - 总行数 + 1」推算首行期号，必须按真实期号定位。
+    """
+    from app.core.database import sync_engine
+    table = _history_table_name(lottery_type)
+    with sync_engine.connect() as conn:
+        rows = conn.execute(text(f"SELECT issue_num FROM {table} ORDER BY issue_num")).fetchall()
+
+    issues = []
+    for (val,) in rows:
+        try:
+            issues.append(int(val))
+        except (TypeError, ValueError):
+            continue
+    return issues
+
+
 def _load_raw_sync(lottery_type: str, limit: int = None) -> pd.DataFrame:
     """同步读取原始表（含全部字段）
 
@@ -315,7 +451,7 @@ def _load_raw_sync(lottery_type: str, limit: int = None) -> pd.DataFrame:
     避免 pandas 对非 SQLAlchemy 连接发出的 UserWarning。
     """
     from app.core.database import sync_engine
-    table = 'ssq_history' if lottery_type == 'ssq' else 'dlt_history'
+    table = _history_table_name(lottery_type)
     query = f"SELECT * FROM {table} ORDER BY issue_num"
     if limit:
         query += f" LIMIT {limit}"
@@ -330,7 +466,7 @@ def _get_max_issue_sync(lottery_type: str):
     这里统一转 int，让所有下游（回测、进化闸门）做期号算术都安全。
     """
     from app.core.database import sync_engine
-    table = 'ssq_history' if lottery_type == 'ssq' else 'dlt_history'
+    table = _history_table_name(lottery_type)
     with sync_engine.connect() as conn:
         result = conn.exec_driver_sql(f"SELECT MAX(issue_num) FROM {table}")
         val = result.scalar()
@@ -358,6 +494,11 @@ def load_ssq_data_sync(limit: int = None) -> pd.DataFrame:
 def load_dlt_data_sync(limit: int = None) -> pd.DataFrame:
     """同步加载大乐透历史数据（供 Celery 训练/回测使用，带特征缓存）"""
     return _load_features_sync('dlt', limit)
+
+
+def load_data_sync(lottery_type: str, limit: int = None) -> pd.DataFrame:
+    """同步加载任意彩种历史数据（双色球/大乐透/福彩3D/排列三/排列五）"""
+    return _load_features_sync(lottery_type, limit)
 
 
 def _load_features_sync(lottery_type: str, limit: int = None) -> pd.DataFrame:
@@ -424,3 +565,36 @@ DLT_TARGET_COLS = (
     + [f'mh_b{k}' for k in range(1, DLT_BACK_RANGE + 1)]
 )
 # 总目标: 35 + 12 = 47
+
+
+# ==================== 数字型彩种列名（按位置生成并缓存） ====================
+_DIGIT_COL_CACHE = {}
+
+
+def digit_feature_cols(lottery_type: str) -> list:
+    """
+    数字型彩种特征列名：数据库统计列 + 每位近 10 期 10 维频率列。
+    福彩3D/排列三：43 + 30 = 73 维；排列五：43 + 50 = 93 维。
+    """
+    cached = _DIGIT_COL_CACHE.get((lottery_type, 'feature'))
+    if cached is not None:
+        return cached
+    positions = len(digit_columns(lottery_type))
+    cols = DIGIT_DB_FEATURE_COLS + [
+        f'freq_p{p}_d{k}' for p in range(positions) for k in range(DIGIT_RANGE)]
+    _DIGIT_COL_CACHE[(lottery_type, 'feature')] = cols
+    return cols
+
+
+def digit_target_cols(lottery_type: str) -> list:
+    """
+    数字型彩种目标列名：每位 10 维 one-hot，按位置顺序拼接。
+    福彩3D/排列三：30 维；排列五：50 维。
+    """
+    cached = _DIGIT_COL_CACHE.get((lottery_type, 'target'))
+    if cached is not None:
+        return cached
+    positions = len(digit_columns(lottery_type))
+    cols = [f'mh_p{p}_d{k}' for p in range(positions) for k in range(DIGIT_RANGE)]
+    _DIGIT_COL_CACHE[(lottery_type, 'target')] = cols
+    return cols

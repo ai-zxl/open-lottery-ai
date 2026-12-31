@@ -139,26 +139,3 @@ export function ensemblePredict(lotteryType, topK = 5) {
     method: 'post'
   })
 }
-
-/**
- * 双向一致性诊断：随机基线 + 严格样本外回测 + 正/反向一致性判定
- * @param {string} lotteryType - 'ssq' 或 'dlt'
- * @param {Object} [opts] - 可选参数
- * @param {number} [opts.nPeriods] - 回测期数
- * @param {number} [opts.topK] - 每个方向报告的模型数
- * @param {number} [opts.z] - 置信水平 z 值（1.96=95%）
- * @returns {Promise} 返回 { baseline, model_groups, direction_evals, consistency_check, conclusion }
- */
-export function getDiagnostic(lotteryType, { nPeriods, topK = 5, z = 1.96 } = {}) {
-  return request({
-    url: `/predict/diagnostic/${lotteryType}`,
-    method: 'get',
-    // 诊断内部要跑全量回测，耗时较长，放宽超时
-    timeout: 600000,
-    params: {
-      top_k: topK,
-      z,
-      ...(nPeriods ? { n_periods: nPeriods } : {})
-    }
-  })
-}

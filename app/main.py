@@ -9,12 +9,19 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api.routes import health, data, train, predict, models, analysis, agent, hit_analysis
+from app.api.routes import health, data, train, predict, models, analysis, agent, hit_analysis, evaluation
 from app.core.config import settings
 from app.core.database import engine, Base
 from app.core.migrations import run_migrations
 from app.models.model_score import ModelScore  # noqa: F401 确保建表元数据注册
 from app.models.hit_analysis import HitAnalysis  # noqa: F401
+# 新增彩种（福彩3D/排列三/排列五）的 ORM 必须在 create_all 前被导入，否则不会建表
+from app.models.fc3d_history import Fc3dHistory  # noqa: F401
+from app.models.fc3d_forecast import Fc3dForecast  # noqa: F401
+from app.models.pl3_history import Pl3History  # noqa: F401
+from app.models.pl3_forecast import Pl3Forecast  # noqa: F401
+from app.models.pl5_history import Pl5History  # noqa: F401
+from app.models.pl5_forecast import Pl5Forecast  # noqa: F401
 
 logger = logging.getLogger(__name__)
 
@@ -49,7 +56,21 @@ async def lifespan(app: FastAPI):
         # 在 app.state 里挂个标记，让 /health 能读
         app.state.db_available = db_ok
 
+    # 启动定时一键预测调度（随 API 进程运行，不占用 Celery 训练队列）
+    scheduler_task = None
+    if settings.SCHEDULED_PREDICT_ENABLED:
+        from app.services.scheduled_predict_service import daily_scheduler_loop
+        scheduler_task = asyncio.create_task(daily_scheduler_loop())
+
     yield
+
+    # 关闭阶段：先停调度，再释放连接池
+    if scheduler_task is not None:
+        scheduler_task.cancel()
+        try:
+            await scheduler_task
+        except asyncio.CancelledError:
+            pass
 
     # 关闭阶段：只有 DB 真连上过才 dispose，否则避免对未建立的池做多余动作
     if db_ok:
@@ -82,3 +103,4 @@ app.include_router(models.router)
 app.include_router(analysis.router)
 app.include_router(agent.router)
 app.include_router(hit_analysis.router)
+app.include_router(evaluation.router)

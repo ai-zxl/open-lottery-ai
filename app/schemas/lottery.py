@@ -48,7 +48,7 @@ class DLTHistoryResponse(BaseModel):
 # ---------- 训练请求 ----------
 class TrainRequest(BaseModel):
     """训练任务请求"""
-    lottery_type: str = "ssq"          # 'ssq' 或 'dlt'
+    lottery_type: str = "ssq"          # ssq/dlt/fc3d/pl3/pl5
     epochs: int = 50
     batch_size: int = 32
     seq_len: int = 30
@@ -56,11 +56,12 @@ class TrainRequest(BaseModel):
     with_fetch: bool = True
     seed: Optional[int] = None         # 随机种子，None 时由 trainer 用时间戳自动生成
     auto_params: bool = False          # True 时从高命中率模型超参区间采样 epochs/batch_size/learning_rate
+    direction: str = "forward"         # forward=正推(上一期→下一期)；backward=反推(下一期→上一期)
 
 # ---------- 自我进化请求 ----------
 class EvolveRequest(BaseModel):
     """自我进化闭环手动触发请求"""
-    lottery_type: str = "ssq"          # 'ssq' 或 'dlt'
+    lottery_type: str = "ssq"          # ssq/dlt/fc3d/pl3/pl5
     n_models: Optional[int] = None     # 本轮训练模型数，None 时取配置 SELF_EVOLVE_N_MODELS
     force: bool = False                # True 时忽略「无新数据」闸门，强制跑一轮
 
@@ -73,7 +74,7 @@ class TrainResponse(BaseModel):
 # ---------- 预测请求/响应 ----------
 class PredictRequest(BaseModel):
     """预测请求"""
-    lottery_type: str = "ssq"
+    lottery_type: str = "ssq"          # ssq/dlt/fc3d/pl3/pl5
     model_version: Optional[str] = "latest"
     model_name: Optional[str] = None   # 新增：指定具体模型文件名（如 ssq_epochs50_bs32_seq30_lr0_0001_1234567890.pt）
 

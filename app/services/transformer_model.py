@@ -56,82 +56,6 @@ class PositionalEncoding(nn.Module):
         return x + self.pe[:, :x.size(1), :]
 
 
-class MLPHead(nn.Module):
-    """带残差 + LayerNorm 的两层 MLP 输出头"""
-    def __init__(self, d_model, output_dim, dropout=0.1):
-        super().__init__()
-        self.norm = nn.LayerNorm(d_model)
-        self.fc1 = nn.Linear(d_model, d_model)
-        self.act = nn.GELU()
-        self.drop = nn.Dropout(dropout)
-        self.fc2 = nn.Linear(d_model, output_dim)
-
-    def forward(self, x):
-        # x: (batch, d_model)
-        h = self.fc1(x)
-        h = self.act(h)
-        h = self.drop(h)
-        # 残差连接（维度相同）
-        h = self.norm(h + x)
-        return self.fc2(h)
-
-
-class LotteryTransformer(nn.Module):
-    """
-    彩票预测 Transformer 模型（双头版）。
-
-    输入形状: (batch, seq_len, input_dim)
-    输出形状: (batch, output_dim) 其中 output_dim = num_red + num_blue
-
-    当 red_dim / blue_dim 同时给出时启用双头输出，分别预测红球与蓝球，
-    在 forward 中拼接为 (batch, output_dim) 返回，保持向后兼容。
-    """
-    def __init__(self, input_dim, d_model=128, nhead=4, num_layers=3,
-                 output_dim=7, red_dim=None, blue_dim=None, dropout=0.1):
-        super().__init__()
-        self.input_dim = input_dim
-        self.output_dim = output_dim
-        self.red_dim = red_dim
-        self.blue_dim = blue_dim
-        self.dual_head = (red_dim is not None) and (blue_dim is not None)
-
-        # 输入投影 + 输入归一化（缓解未归一特征波动）
-        self.input_proj = nn.Linear(input_dim, d_model)
-        self.input_norm = nn.LayerNorm(d_model)
-        self.pos_enc = PositionalEncoding(d_model)
-
-        encoder_layer = nn.TransformerEncoderLayer(
-            d_model=d_model,
-            nhead=nhead,
-            dim_feedforward=d_model * 4,
-            batch_first=True,
-            dropout=dropout,
-            activation='gelu'
-        )
-        self.encoder = nn.TransformerEncoder(encoder_layer, num_layers=num_layers)
-
-        # 输出头：双头 / 单头
-        if self.dual_head:
-            self.red_head = MLPHead(d_model, red_dim, dropout)
-            self.blue_head = MLPHead(d_model, blue_dim, dropout)
-        else:
-            self.output_layer = MLPHead(d_model, output_dim, dropout)
-
-    def forward(self, x):
-        # x: (batch, seq_len, input_dim)
-        x = self.input_proj(x)         # (batch, seq_len, d_model)
-        x = self.input_norm(x)
-        x = self.pos_enc(x)            # 加上位置编码
-        x = self.encoder(x)           # (batch, seq_len, d_model)
-        x = x[:, -1, :]                # 取最后一个时间步的输出
-
-        if self.dual_head:
-            red_out = self.red_head(x)     # (batch, red_dim)
-            blue_out = self.blue_head(x)   # (batch, blue_dim)
-            return torch.cat([red_out, blue_out], dim=-1)  # (batch, output_dim)
-        return self.output_layer(x)        # (batch, output_dim)
-
-
 class LotteryClassifier(nn.Module):
     """
     多标签分类彩票预测模型。
@@ -213,3 +137,63 @@ class LotteryClassifier(nn.Module):
         red_logits = self.red_head(seq_feat)    # (batch, num_red)
         blue_logits = self.blue_head(seq_feat)  # (batch, num_blue)
         return torch.cat([red_logits, blue_logits], dim=-1)  # (batch, output_dim)
+
+
+class DigitClassifier(nn.Module):
+    """
+    数字型彩种（福彩3D/排列三/排列五）预测模型。
+
+    输入: (batch, seq_len, input_dim) — 标准化特征 + 每位历史 one-hot
+    输出: (batch, num_positions * 10) — 每位 10 个数字的 raw logits
+
+    与 LotteryClassifier 的差异：
+    - 不存在「红球/蓝球」两类号码空间，改为「每位 0~9 分类」；
+    - 共享同一个 Transformer Encoder，每位独立分类头，避免位置间互相干扰；
+    - 每位输出 10 类，配合 BCEWithLogitsLoss（正样本权重 9）训练。
+    """
+    def __init__(self, input_dim, d_model=128, nhead=4, num_layers=3,
+                 num_positions=3, dropout=0.15, grad_checkpoint=False, digit_range=10):
+        super().__init__()
+        self.input_dim = input_dim
+        self.num_positions = num_positions
+        self.digit_range = digit_range
+        self.output_dim = num_positions * digit_range
+        self.grad_checkpoint = grad_checkpoint
+
+        self.input_proj = nn.Linear(input_dim, d_model)
+        self.input_norm = nn.LayerNorm(d_model)
+        self.pos_enc = PositionalEncoding(d_model)
+
+        encoder_layer = nn.TransformerEncoderLayer(
+            d_model=d_model,
+            nhead=nhead,
+            dim_feedforward=d_model * 4,
+            batch_first=True,
+            dropout=dropout,
+            activation='gelu'
+        )
+        self.encoder = nn.TransformerEncoder(encoder_layer, num_layers=num_layers)
+
+        # 每位一个分类头（10 类）
+        self.heads = nn.ModuleList([
+            LotteryClassifier._build_classifier_head(d_model, digit_range, dropout)
+            for _ in range(num_positions)
+        ])
+        self.seq_proj = nn.Linear(d_model * 2, d_model)
+
+    def forward(self, x):
+        # x: (batch, seq_len, input_dim)
+        x = self.input_proj(x)
+        x = self.input_norm(x)
+        x = self.pos_enc(x)
+        if self.grad_checkpoint and self.training:
+            for layer in self.encoder.layers:
+                x = checkpoint(layer, x, use_reentrant=False)
+        else:
+            x = self.encoder(x)
+
+        last_step = x[:, -1, :]
+        mean_step = x.mean(dim=1)
+        seq_feat = self.seq_proj(torch.cat([last_step, mean_step], dim=-1))
+
+        return torch.cat([head(seq_feat) for head in self.heads], dim=-1)

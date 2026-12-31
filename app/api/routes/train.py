@@ -8,26 +8,49 @@ from celery.result import AsyncResult
 from fastapi import APIRouter, HTTPException, Query
 
 from app.core.celery_app import celery_app
+from app.core.config import settings
+from app.core.queue_guard import check_queue_capacity, get_queue_length
 from app.schemas.lottery import TrainRequest, TrainResponse, EvolveRequest
 from app.tasks.training_jobs import start_training, run_full_pipeline
 from app.tasks.evolution_jobs import run_self_evolution
 from app.services.backtest_service import (
     get_top_hyperparams, get_top_models, sample_recommended_params,
 )
+from app.services.game_registry import is_supported
 
 router = APIRouter(prefix="/train", tags=["Training"])
 
+
+@router.get("/queue/status")
+def queue_status():
+    """查看当前待执行任务数与提交上限"""
+    return {
+        "queue_length": get_queue_length(),
+        "queue_max": settings.TRAIN_QUEUE_MAX,
+        "backtest_queue_length": get_queue_length("backtest"),
+        "backtest_queue_max": settings.BACKTEST_QUEUE_MAX,
+        "check_enabled": settings.TRAIN_QUEUE_CHECK_ENABLED,
+    }
+
+
+async def _reject_if_queue_full():
+    """队列达到上限时返回 429，避免无限提交导致任务长期积压"""
+    allowed, current, limit, msg = await asyncio.to_thread(check_queue_capacity)
+    if not allowed:
+        raise HTTPException(status_code=429, detail=msg)
+
+
 @router.get("/recommended-params")
 async def get_recommended_params(
-    lottery_type: str = Query('ssq', description="彩种：ssq 或 dlt")
+    lottery_type: str = Query('ssq', description="彩种：ssq/dlt/fc3d/pl3/pl5")
 ):
     """
     获取推荐训练参数（基于 P2 高命中率模型超参分布）。
     返回超参区间 + Top 模型回测得分 + 一组采样参数供直接使用。
     无回测数据时返回 has_recommendation=False，前端应回退到手动输入。
     """
-    if lottery_type not in ('ssq', 'dlt'):
-        raise HTTPException(status_code=400, detail="lottery_type 必须是 ssq 或 dlt")
+    if not is_supported(lottery_type):
+        raise HTTPException(status_code=400, detail="lottery_type 必须是 ssq/dlt/fc3d/pl3/pl5 之一")
 
     hyperparams = await asyncio.to_thread(get_top_hyperparams, lottery_type)
     top_model_names = await asyncio.to_thread(get_top_models, lottery_type, 10)
@@ -49,8 +72,9 @@ async def start_evolve(request: EvolveRequest):
     流程：抓取/检测新数据 → 回测 → 采样高命中率参数 → 批量训练 → 复测 → 晋升 → 集成预测入库。
     force=True 时忽略「无新数据」闸门强制跑一轮。
     """
-    if request.lottery_type not in ('ssq', 'dlt'):
-        raise HTTPException(status_code=400, detail="lottery_type 必须是 ssq 或 dlt")
+    if not is_supported(request.lottery_type):
+        raise HTTPException(status_code=400, detail="lottery_type 必须是 ssq/dlt/fc3d/pl3/pl5 之一")
+    await _reject_if_queue_full()
     task = run_self_evolution.delay(
         lottery_type=request.lottery_type,
         n_models=request.n_models,
@@ -72,6 +96,7 @@ async def start_train(request: TrainRequest):
     提交后立即返回 task_id，用于后续查询进度。
     若 with_fetch=True，则先执行数据抓取再训练。
     """
+    await _reject_if_queue_full()
     lottery_type = request.lottery_type
     epochs = request.epochs
     batch_size = request.batch_size
@@ -95,7 +120,8 @@ async def start_train(request: TrainRequest):
             batch_size=batch_size,
             seq_len=seq_len,
             learning_rate=learning_rate,
-            seed=seed
+            seed=seed,
+            direction=request.direction
         )
         message = "完整训练任务已提交（先抓取数据再训练）"
     else:
@@ -105,12 +131,14 @@ async def start_train(request: TrainRequest):
             batch_size=batch_size,
             seq_len=seq_len,
             learning_rate=learning_rate,
-            seed=seed
+            seed=seed,
+            direction=request.direction
         )
         message = "训练任务已提交"
 
     if request.auto_params:
         message += f"（自动参数: epochs={epochs}, bs={batch_size}, lr={learning_rate:.8f}）"
+    message += f" [方向={request.direction}]"
 
     return TrainResponse(
         task_id=task.id,

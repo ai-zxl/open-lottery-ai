@@ -4,7 +4,9 @@
 增强：新增历史开奖自相似度分析接口。
 """
 import asyncio
+import datetime
 import statistics
+from decimal import Decimal
 
 from fastapi import APIRouter, Depends, Query, HTTPException
 from sqlalchemy import select, desc, func
@@ -14,6 +16,7 @@ from app.core.database import get_db
 from app.models.dlt_history import DLTHistory
 from app.models.ssq_history import SSQHistory
 from app.services.analysis_service import self_similarity_sync
+from app.services.game_registry import history_model, is_digit, is_supported
 from app.services.number_utils import extract_history_numbers
 
 router = APIRouter(prefix="/data", tags=["Data"])
@@ -83,13 +86,71 @@ async def get_latest_dlt(db: AsyncSession = Depends(get_db)):
     return row
 
 
+# ==================== 通用历史查询（支持全部彩种） ====================
+def _row_to_dict(row) -> dict:
+    """ORM 行转 dict：日期/Decimal 转为可 JSON 序列化的字符串/浮点"""
+    data = {}
+    for col in row.__table__.columns:
+        val = getattr(row, col.key, None)
+        if val is None:
+            data[col.key] = None
+        elif isinstance(val, (datetime.date, datetime.datetime)):
+            data[col.key] = val.strftime('%Y-%m-%d')
+        elif isinstance(val, Decimal):
+            data[col.key] = float(val)
+        else:
+            data[col.key] = val
+    return data
+
+
+@router.get("/list/{lottery_type}")
+async def list_history_data(
+    lottery_type: str,
+    limit: int = Query(100, ge=1, le=1000),
+    offset: int = Query(0, ge=0),
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    通用历史数据查询（按期号降序）：
+    前端对福彩3D/排列三/排列五统一走这里，双色球/大乐透亦可复用。
+    """
+    if not is_supported(lottery_type):
+        raise HTTPException(400, "lottery_type 必须是 ssq/dlt/fc3d/pl3/pl5 之一")
+    model = history_model(lottery_type)
+    total = (await db.execute(select(func.count()).select_from(model))).scalar_one()
+    rows = (await db.execute(
+        select(model).order_by(desc(model.issue_num)).offset(offset).limit(limit)
+    )).scalars().all()
+    return {"total": total, "items": [_row_to_dict(r) for r in rows]}
+
+
+@router.get("/latest/{lottery_type}")
+async def get_latest_data(lottery_type: str, db: AsyncSession = Depends(get_db)):
+    """通用最新一期开奖查询"""
+    if not is_supported(lottery_type):
+        raise HTTPException(400, "lottery_type 必须是 ssq/dlt/fc3d/pl3/pl5 之一")
+    model = history_model(lottery_type)
+    row = (await db.execute(
+        select(model).order_by(desc(model.issue_num)).limit(1)
+    )).scalar_one_or_none()
+    if not row:
+        raise HTTPException(404, "No data")
+    return _row_to_dict(row)
+
+
 # ==================== 走势图统计 ====================
-# 彩种号码范围配置
+# 彩种号码范围配置（数字型彩种号码为 0~9，red_min=0）
 _TREND_CONFIG = {
     'ssq': {'red_max': 33, 'blue_max': 16, 'red_pick': 6, 'blue_pick': 1,
-            'red_small_max': 16},
+            'red_small_max': 16, 'red_min': 1},
     'dlt': {'red_max': 35, 'blue_max': 12, 'red_pick': 5, 'blue_pick': 2,
-            'red_small_max': 17, 'blue_small_max': 6},
+            'red_small_max': 17, 'blue_small_max': 6, 'red_min': 1},
+    'fc3d': {'red_max': 9, 'blue_max': 0, 'red_pick': 3, 'blue_pick': 0,
+             'red_small_max': 4, 'red_min': 0},
+    'pl3': {'red_max': 9, 'blue_max': 0, 'red_pick': 3, 'blue_pick': 0,
+            'red_small_max': 4, 'red_min': 0},
+    'pl5': {'red_max': 9, 'blue_max': 0, 'red_pick': 5, 'blue_pick': 0,
+            'red_small_max': 4, 'red_min': 0},
 }
 
 
@@ -100,7 +161,13 @@ def _trend_extract(row, lottery_type):
     """
     cfg = _TREND_CONFIG[lottery_type]
     reds, blues = extract_history_numbers(lottery_type, row)
-    if lottery_type == 'ssq':
+    if is_digit(lottery_type):
+        # 数字型：号码为各位数字，和值/跨度/奇偶等统计字段与选号型同名
+        sum_v, span_v = row.digit_summation, row.digit_span
+        odd_v, even_v = row.digit_odd_count, row.digit_even_count
+        small_v, big_v = row.digit_small_count, row.digit_big_count
+        blue_sum_v, blue_span_v = None, None
+    elif lottery_type == 'ssq':
         sum_v, span_v = row.red_summation, row.red_span
         odd_v, even_v = row.red_odd_count, row.red_even_count
         small_v, big_v = row.red_small_count, row.red_big_count
@@ -150,11 +217,11 @@ async def get_trend_data(
     走势图数据：号码频率、当前遗漏、和值/跨度走势序列、冷热号与形态分布。
     全部基于数据库真实开奖记录计算。
     """
-    if lottery_type not in ('ssq', 'dlt'):
-        raise HTTPException(400, "lottery_type 必须是 ssq 或 dlt")
+    if lottery_type not in _TREND_CONFIG:
+        raise HTTPException(400, "lottery_type 必须是 ssq/dlt/fc3d/pl3/pl5 之一")
 
     cfg = _TREND_CONFIG[lottery_type]
-    model = SSQHistory if lottery_type == 'ssq' else DLTHistory
+    model = history_model(lottery_type)
 
     # 历史总期数
     total_history = (await db.execute(select(func.count()).select_from(model))).scalar_one()
@@ -167,9 +234,10 @@ async def get_trend_data(
     if not rows:
         raise HTTPException(404, "暂无开奖数据")
 
-    red_freq = {n: 0 for n in range(1, cfg['red_max'] + 1)}
+    red_start = cfg.get('red_min', 1)
+    red_freq = {n: 0 for n in range(red_start, cfg['red_max'] + 1)}
     blue_freq = {n: 0 for n in range(1, cfg['blue_max'] + 1)}
-    red_last_idx = {n: -1 for n in range(1, cfg['red_max'] + 1)}
+    red_last_idx = {n: -1 for n in range(red_start, cfg['red_max'] + 1)}
     blue_last_idx = {n: -1 for n in range(1, cfg['blue_max'] + 1)}
 
     trend = []
@@ -206,7 +274,7 @@ async def get_trend_data(
     last_idx = len(rows) - 1
     # 遗漏：最新一期已出现为 0，窗口内从未出现则记为窗口长度
     red_missing = {n: (last_idx - red_last_idx[n]) if red_last_idx[n] >= 0 else len(rows)
-                   for n in range(1, cfg['red_max'] + 1)}
+                   for n in range(red_start, cfg['red_max'] + 1)}
     blue_missing = {n: (last_idx - blue_last_idx[n]) if blue_last_idx[n] >= 0 else len(rows)
                     for n in range(1, cfg['blue_max'] + 1)}
 
@@ -266,8 +334,8 @@ async def get_history_similarity(
     相似度用位掩码 + numpy 向量化计算（O(N²) set 双重循环 → 亚秒级）；
     全量分析结果按最新期号缓存，新期导入前重复访问零计算。
     """
-    if lottery_type not in ('ssq', 'dlt'):
-        raise HTTPException(400, "lottery_type 必须是 ssq 或 dlt")
+    if not is_supported(lottery_type):
+        raise HTTPException(400, "lottery_type 必须是 ssq/dlt/fc3d/pl3/pl5 之一")
 
     # 全量分析（limit 为空/0）可按最新期号缓存
     use_cache = not (limit and limit > 0)
@@ -276,7 +344,7 @@ async def get_history_similarity(
         if cached is not None:
             return cached[1]
 
-    hist_model = SSQHistory if lottery_type == 'ssq' else DLTHistory
+    hist_model = history_model(lottery_type)
     stmt = select(hist_model).order_by(desc(hist_model.issue_num))
     if limit and limit > 0:
         stmt = stmt.limit(limit)

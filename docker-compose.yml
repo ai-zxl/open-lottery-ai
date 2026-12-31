@@ -19,18 +19,12 @@ services:
     container_name: lottery-redis
     ports:
       - "6379:6379"
-    restart: unless-stopped
-
-  rabbitmq:
-    image: rabbitmq:3.12-management
-    container_name: lottery-rabbitmq
-    ports:
-      - "5672:5672"
-      - "15672:15672"
-    environment:
-      RABBITMQ_DEFAULT_USER: guest
-      RABBITMQ_DEFAULT_PASS: guest
+    # 同时承担 Celery 队列(broker)与结果存储，必须开启 AOF，避免重启丢失排队任务
+    command: redis-server --appendonly yes --appendfsync everysec
+    volumes:
+      - redis_data:/data
     restart: unless-stopped
 
 volumes:
   mysql_data:
+  redis_data:

@@ -27,20 +27,25 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 # 导入配置
 from app.core.config import settings
+from app.core.queue_guard import check_queue_capacity
+from app.services.game_registry import all_lottery_types, history_model
 
-BASE_URL = "http://localhost:8000"          # API 地址
+BASE_URL = f"http://localhost:{settings.API_PORT}"   # API 地址（跟随 .env 中的 API_PORT）
 MAX_RETRIES = 3                             # 最大重试次数
 RETRY_DELAY = 2                             # 重试间隔（秒）
 REQUEST_TIMEOUT = 30                        # 请求超时时间（秒）
 RESULT_CSV = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models", "batch_train_results.csv")
-ROUND_DELAY = 30                            # 每轮提交之间的间隔（秒）
+ROUND_DELAY = int(os.getenv("BATCH_ROUND_DELAY", "30"))  # 每轮提交之间的间隔（秒，可环境变量覆盖）
 FETCH_INTERVAL = 6 * 3600                    # 增量抓取间隔（秒）：每 6 小时重新抓取一次，让持续运行的脚本也能滚动获取新期开奖数据
 
 # ==================== 随机参数范围（深度搜索） ====================
-LOTTERY_TYPES = ["ssq", "dlt"]              # 彩种候选：ssq/dlt
+LOTTERY_TYPES = list(all_lottery_types())   # 彩种候选：ssq/dlt/fc3d/pl3/pl5（由 game_registry 统一注册）
 EPOCHS_RANGE = (50, 200)                    # 训练轮数范围（充分训练，配合早停）
 BATCH_SIZES = [16, 32, 64, 128, 256]        # 批次大小候选（全覆盖）
 LR_MIN, LR_MAX = 0.00001, 0.00005           # 学习率范围（对数均匀采样，全覆盖）
+SEQ_LEN_CHOICES = [60, 120, 240, 480, 1024] # seq_len 候选（短/中/长序列都覆盖）
+SEQ_LEN_MAX = 1024                          # seq_len 上限（长序列显存与位置编码的安全边界）
+MIN_WINDOWS = 500                           # 至少能切出的训练窗口数（避免只剩几十条样本）
 
 with_fetch = False                          # 不抓取数据（数据已存在）
 
@@ -55,7 +60,7 @@ def get_total_count(lottery_type):
         database=settings.MYSQL_DATABASE
     )
     cursor = conn.cursor()
-    table = 'ssq_history' if lottery_type == 'ssq' else 'dlt_history'
+    table = history_model(lottery_type).__tablename__
     cursor.execute(f"SELECT COUNT(*) FROM {table}")
     count = cursor.fetchone()[0]
     conn.close()
@@ -96,9 +101,14 @@ def generate_random_params(total_map, hyperparams_map=None):
 
     # 每轮随机 seed，避免所有模型初始化权重相同导致预测趋同
     seed = random.randint(1, 2147483647)
-    # seq_len：取最大值（trainer 会自动保护 MIN_SAMPLES=200）
+    # seq_len：在候选区间内随机，保证至少能切出 MIN_WINDOWS 个窗口
+    # （窗口数 = 总期数 - seq_len；取满长度会让样本只剩几十条，训练出来的是噪声模型）
     total = total_map[lottery_type]
-    seq_len = total - 1
+    upper = max(30, min(SEQ_LEN_MAX, total - MIN_WINDOWS))
+    candidates = [s for s in SEQ_LEN_CHOICES if s <= upper] or [upper]
+    seq_len = random.choice(candidates)
+    # 训练方向：随机选择 forward(正推) 或 backward(反推)，保证双向模型都产出
+    direction = random.choice(["forward", "backward"])
     return {
         "lottery_type": lottery_type,
         "epochs": epochs,
@@ -106,7 +116,8 @@ def generate_random_params(total_map, hyperparams_map=None):
         "seq_len": seq_len,
         "learning_rate": learning_rate,
         "seed": seed,
-        "with_fetch": with_fetch
+        "with_fetch": with_fetch,
+        "direction": direction
     }
 
 # ==================== 提交任务函数（带重试） ====================
@@ -146,7 +157,7 @@ def append_result(params, status, task_id=""):
         if new_file:
             writer.writerow([
             "lottery_type", "epochs", "batch_size", "seq_len",
-            "learning_rate", "seed", "status",
+            "learning_rate", "seed", "direction", "status",
             "best_val_loss", "best_epoch",
             "final_train_loss", "final_val_loss",
             "input_dim", "run_id"
@@ -154,6 +165,7 @@ def append_result(params, status, task_id=""):
         writer.writerow([
             params["lottery_type"], params["epochs"], params["batch_size"],
             params["seq_len"], params["learning_rate"], params.get("seed", ""),
+            params.get("direction", "forward"),
             status,
             "", "", "", "", "",
             task_id
@@ -164,13 +176,27 @@ def run_fetch_scripts():
     """调用增量抓取脚本更新数据（无新数据或失败时直接跳过，继续提交训练）"""
     from app.scripts.fetch_ssq_incremental import main as fetch_ssq
     from app.scripts.fetch_dlt_incremental import main as fetch_dlt
+    from app.scripts.fetch_fc3d_incremental import main as fetch_fc3d
+    from app.scripts.fetch_pl3_pl5_incremental import main as fetch_pl3_pl5
 
-    for name, fn in [("双色球 (ssq)", fetch_ssq), ("大乐透 (dlt)", fetch_dlt)]:
-        print(f"\n📥 开始增量抓取: {name} ...")
-        try:
-            fn()
-        except Exception as e:
-            print(f"⚠️ {name} 抓取失败（忽略并继续）: {e}")
+    jobs = [
+        ("双色球 (ssq)", fetch_ssq),
+        ("大乐透 (dlt)", fetch_dlt),
+        ("福彩3D (fc3d)", fetch_fc3d),
+        ("排列三/排列五 (pl3/pl5)", fetch_pl3_pl5),
+    ]
+    # 抓取脚本会读取 sys.argv 判断彩种，这里清空参数让其使用默认全量
+    argv_backup = sys.argv[1:]
+    sys.argv = sys.argv[:1]
+    try:
+        for name, fn in jobs:
+            print(f"\n📥 开始增量抓取: {name} ...")
+            try:
+                fn()
+            except Exception as e:
+                print(f"⚠️ {name} 抓取失败（忽略并继续）: {e}")
+    finally:
+        sys.argv = [sys.argv[0]] + argv_backup
 
 # ==================== 启动检查 ====================
 print("=" * 60)
@@ -179,8 +205,9 @@ print(f"   彩种候选: {LOTTERY_TYPES}")
 print(f"   训练轮数范围: {EPOCHS_RANGE}")
 print(f"   批次大小候选: {BATCH_SIZES}")
 print(f"   学习率范围: {LR_MIN} ~ {LR_MAX}")
-print(f"   seq_len: 取最大值（trainer 自动保护 MIN_SAMPLES=200）")
+print(f"   seq_len: {SEQ_LEN_CHOICES} 中随机（保证窗口数 >= {MIN_WINDOWS}，上限 {SEQ_LEN_MAX}）")
 print(f"   提交间隔: {ROUND_DELAY} 秒")
+print(f"   训练方向: 随机 forward/backward（双向产出）")
 print(f"   提交记录: {RESULT_CSV}（追加）")
 print("=" * 60)
 
@@ -231,9 +258,16 @@ while True:
     except Exception as e:
         print(f"⚠️ 获取超参区间失败（回退全随机）: {e}")
 
+    # 队列深度闸门：与 API 共用同一上限，避免无限提交把 Redis 队列堆到数千条
+    allowed, current, limit, msg = check_queue_capacity()
+    if not allowed:
+        print(f"\n⏸ 第 {round_no} 轮跳过：{msg}（{round_no} 轮后 {ROUND_DELAY}s 重试）", flush=True)
+        time.sleep(ROUND_DELAY)
+        continue
+
     params = generate_random_params(total_map, hyperparams_map)
 
-    print(f"\n🔄 第 {round_no} 轮 | 彩种: {params['lottery_type']} | epochs: {params['epochs']} | "
+    print(f"\n🔄 第 {round_no} 轮 | 队列 {current}/{limit} | 彩种: {params['lottery_type']} | 方向: {params.get('direction','forward')} | epochs: {params['epochs']} | "
           f"batch_size: {params['batch_size']} | seq_len: {params['seq_len']} | "
           f"lr: {params['learning_rate']:.8f} | seed: {params['seed']}")
 

@@ -10,13 +10,15 @@ from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import StreamingResponse
 
 from app.core.celery_app import celery_app
+from app.core.config import settings
+from app.core.queue_guard import check_backtest_capacity
 from app.schemas.lottery import PredictRequest, PredictResponse, TrainResponse, BatchPredictRequest
 from app.services.predictor import (
     get_prediction, get_predictions_batch, iter_predictions_batch,
 )
 from app.services.backtest_service import get_leaderboard
 from app.services.ensemble_service import ensemble_predict
-from app.services.diagnostic_service import run_diagnostic, quick_diagnostic
+from app.services.game_registry import all_lottery_types, is_supported, scheduled_time
 from app.tasks.training_jobs import run_backtest
 
 router = APIRouter(prefix="/predict", tags=["Prediction"])
@@ -60,8 +62,8 @@ async def predict_batch(lottery_type: str, request: BatchPredictRequest):
     批量并行预测：一次提交多个模型，后端线程池并行推理 + 批量入库。
     相比前端逐个请求，数据只加载一次、单会话提交、推理不阻塞事件循环。
     """
-    if lottery_type not in ("ssq", "dlt"):
-        raise HTTPException(400, "lottery_type 必须是 ssq 或 dlt")
+    if not is_supported(lottery_type):
+        raise HTTPException(400, "lottery_type 必须是 ssq/dlt/fc3d/pl3/pl5 之一")
     if not request.models:
         raise HTTPException(400, "models 不能为空")
     try:
@@ -79,8 +81,8 @@ async def predict_batch_stream(lottery_type: str, request: BatchPredictRequest):
     批量并行预测（流式）：NDJSON 响应，每行一个 JSON 事件，前端可逐行读取实时进度。
     事件类型：start（总数）→ progress（单模型完成）× N → done（汇总）；异常时推 error 事件。
     """
-    if lottery_type not in ("ssq", "dlt"):
-        raise HTTPException(400, "lottery_type 必须是 ssq 或 dlt")
+    if not is_supported(lottery_type):
+        raise HTTPException(400, "lottery_type 必须是 ssq/dlt/fc3d/pl3/pl5 之一")
     if not request.models:
         raise HTTPException(400, "models 不能为空")
     workers = min(max(request.max_workers or 16, 1), 16)
@@ -106,9 +108,15 @@ async def start_backtest(lottery_type: str, n_periods: int = 30):
     """
     提交回测任务：回测彩种下所有模型的真实命中率，写入 model_score 表。
     """
-    if lottery_type not in ("ssq", "dlt"):
-        raise HTTPException(400, "lottery_type 必须是 ssq 或 dlt")
-    task = run_backtest.delay(lottery_type=lottery_type, n_periods=n_periods)
+    if not is_supported(lottery_type):
+        raise HTTPException(400, "lottery_type 必须是 ssq/dlt/fc3d/pl3/pl5 之一")
+    allowed, _current, _limit, msg = await asyncio.to_thread(check_backtest_capacity)
+    if not allowed:
+        raise HTTPException(429, msg)
+    task = run_backtest.apply_async(
+        kwargs={"lottery_type": lottery_type, "n_periods": n_periods},
+        queue="backtest",
+    )
     return TrainResponse(task_id=task.id, status="pending", message="回测任务已提交")
 
 
@@ -122,8 +130,8 @@ async def leaderboard(
     获取模型真实命中率榜单（按回测综合命中率降序，服务端分页）。
     返回当前页数据 + total 总数；同步 DB 查询放线程池，不阻塞事件循环。
     """
-    if lottery_type not in ("ssq", "dlt"):
-        raise HTTPException(400, "lottery_type 必须是 ssq 或 dlt")
+    if not is_supported(lottery_type):
+        raise HTTPException(400, "lottery_type 必须是 ssq/dlt/fc3d/pl3/pl5 之一")
     result = await asyncio.to_thread(get_leaderboard, lottery_type, page, page_size)
     result["lottery_type"] = lottery_type
     return result
@@ -132,10 +140,10 @@ async def leaderboard(
 @router.post("/ensemble/{lottery_type}")
 async def ensemble(lottery_type: str, top_k: int = 5):
     """
-    集成预测：按回测命中率加权融合 Top-K 模型，生成共识号码。
+    集成预测：等权融合 Top-K forward 模型概率分布，生成共识号码。
     """
-    if lottery_type not in ("ssq", "dlt"):
-        raise HTTPException(400, "lottery_type 必须是 ssq 或 dlt")
+    if not is_supported(lottery_type):
+        raise HTTPException(400, "lottery_type 必须是 ssq/dlt/fc3d/pl3/pl5 之一")
     try:
         return await ensemble_predict(lottery_type, top_k=top_k)
     except ValueError as e:
@@ -144,21 +152,41 @@ async def ensemble(lottery_type: str, top_k: int = 5):
         raise HTTPException(500, f"集成预测失败: {str(e)}")
 
 
-@router.get("/diagnostic/{lottery_type}")
-def diagnostic(lottery_type: str, n_periods: int = Query(default=None, ge=10),
-               top_k: int = Query(default=5, ge=1), z: float = Query(default=1.96)):
-    """
-    双向一致性诊断：随机基线 + 严格样本外回测 + 正向/反向一致性判定。
+# ---------------- 定时一键预测（本期全部模型） ----------------
 
-    返回内容包含：
-    - 随机基线（解析法 + 95% 阈值 + 2 万次蒙特卡洛交叉验证）
-    - forward / backward 各 Top-K 模型的 lift + 95% CI
-    - 双向一致性判定结论（SIGNAL_DETECTED / NO_SIGNAL / INCONSISTENT）
+@router.post("/scheduled/{lottery_type}")
+async def trigger_scheduled_prediction(
+    lottery_type: str,
+    force: bool = Query(False, description="忽略「今日已生成」闸门，强制重跑"),
+    run_backtest: bool = Query(True, description="预测前是否刷新回测评分"),
+):
     """
-    if lottery_type not in ("ssq", "dlt"):
-        raise HTTPException(400, "lottery_type 必须是 ssq 或 dlt")
+    手动触发一次「定时一键预测」：本期全部模型批量预测 + 集成 + 复试。
+    与每日 17:30（双色球、大乐透）、17:00（福彩3D、排列三、排列五）的自动任务走同一套逻辑，用于验证与补跑。
+    """
+    if not is_supported(lottery_type):
+        raise HTTPException(400, "lottery_type 必须是 ssq/dlt/fc3d/pl3/pl5 之一")
+    from app.services.scheduled_predict_service import run_scheduled_prediction
     try:
-        report = run_diagnostic(lottery_type, n_periods=n_periods, top_k=top_k, z=z)
+        return await run_scheduled_prediction(
+            lottery_type, force=force, run_backtest=run_backtest
+        )
     except Exception as e:
-        raise HTTPException(500, f"诊断失败: {e}")
-    return report
+        raise HTTPException(500, f"定时预测执行失败: {e}")
+
+
+@router.get("/scheduled/status")
+def scheduled_prediction_status():
+    """查看定时预测开关、计划时间与最近一次运行结果"""
+    from app.services.scheduled_predict_service import LAST_RUN
+    schedule = {}
+    for lt in all_lottery_types():
+        hour, minute = scheduled_time(lt)
+        schedule[lt] = f"{hour:02d}:{minute:02d}"
+    return {
+        "enabled": settings.SCHEDULED_PREDICT_ENABLED,
+        "schedule": schedule,
+        "run_backtest": settings.SCHEDULED_PREDICT_RUN_BACKTEST,
+        "skip_if_exists": settings.SCHEDULED_PREDICT_SKIP_IF_EXISTS,
+        "last_run": LAST_RUN,
+    }

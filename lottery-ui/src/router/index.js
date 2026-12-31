@@ -3,6 +3,7 @@
  * 定义路由映射和页面懒加载
  */
 import {createRouter, createWebHistory} from 'vue-router'
+import {ElMessage} from 'element-plus'
 
 const routes = [
   { path: '/', redirect: '/dashboard' },
@@ -32,20 +33,25 @@ const routes = [
     meta: { title: '预测分析' }
   },
   {
-    path: '/diagnostic',
-    component: () => import('@/views/diagnostic/index.vue'),
-    meta: { title: '真实性诊断' }
+    path: '/evaluation',
+    component: () => import('@/views/evaluation/index.vue'),
+    meta: { title: '算法评估' }
   },
   {
     path: '/hit-analysis',
     component: () => import('@/views/hit-analysis/index.vue'),
-    meta: { title: '数据分析' }
+    meta: { title: '历史数据分析' }
   }
 ]
 
 const router = createRouter({
   history: createWebHistory(),
   routes
+})
+
+// 切换页面时清理遗留的全局消息，避免上一页的提示跟随到所有页面
+router.beforeEach(() => {
+  ElMessage.closeAll()
 })
 
 export default router

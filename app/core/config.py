@@ -63,9 +63,19 @@ class Settings(BaseSettings):
     MODEL_SAVE_DIR: str
     DEVICE: str
 
+    # ---------- 资源保护配置（均可被 .env 覆盖） ----------
+    # GPU 显存使用上限（0.0~1.0），预留 5% 避免网页/系统卡顿；默认 0.95
+    GPU_MEMORY_FRACTION: float = 0.95
+    # CPU 线程上限；0=不限制，>0=显式设置 torch.set_num_threads，避免 CPU 满载拖死前端
+    CPU_THREADS_LIMIT: int = 0
+
     # ---------- 业务调优参数（均可被 .env 覆盖） ----------
     FETCH_TIMEOUT: int = 120          # 数据抓取脚本子进程超时（秒）
     BACKTEST_PERIODS: int = 30        # 回测滑动窗口期数
+    # 回测收口：只回测训练时间最新的 N 个模型（0=不限制）。
+    # 模型目录随自我进化持续累积（可达十几万个），全量回测是小时级，
+    # 且老模型早已有评分记录，没有重复评估的必要。
+    BACKTEST_MAX_MODELS: int = 5000
     ENSEMBLE_TOP_K: int = 5           # 集成融合取榜单前 K 个模型
     AGENT_MODEL_TOP_K: int = 5        # 智能选模返回前 K 个模型
     MODEL_KEEP_LATEST: int = 80       # 磁盘清理：每个彩种保留最近 N 个模型
@@ -105,11 +115,35 @@ class Settings(BaseSettings):
     # ---------- Celery Worker 并发 ----------
     CELERY_WORKER_CONCURRENCY: int = 4
 
+    # ---------- 任务队列深度保护 ----------
+    # 待执行训练/进化任务上限，超过后拒绝新提交，防止无界堆积（可由 .env 覆盖）
+    TRAIN_QUEUE_MAX: int = 100
+    # 回测走独立队列，避免被训练任务积压阻断预测/集成流程
+    BACKTEST_QUEUE_MAX: int = 20
+    TRAIN_QUEUE_CHECK_ENABLED: bool = True
+
     # ---------- 自我进化闭环配置 ----------
     SELF_EVOLVE_ENABLED: bool = True     # 是否注册 Celery Beat 定时进化任务
     SELF_EVOLVE_N_MODELS: int = 15       # 每轮进化训练的模型数（建议 10-20）
     SELF_EVOLVE_HOUR: int = 9            # 每日触发小时（本地时区）
     SELF_EVOLVE_MINUTE: int = 30         # 每日触发分钟
+    SELF_EVOLVE_STAGGER_MINUTES: int = 10  # 各彩种错峰间隔，避免同时投递堵住训练队列
+
+    # ---------- 定时一键预测（停售前自动跑本期全部模型） ----------
+    SCHEDULED_PREDICT_ENABLED: bool = True      # 开关
+    SCHEDULED_PREDICT_SSQ_HOUR: int = 17        # 双色球 20:00 停售，17:30 预留充足推理时间
+    SCHEDULED_PREDICT_SSQ_MINUTE: int = 30
+    SCHEDULED_PREDICT_DLT_HOUR: int = 17        # 大乐透 21:00 停售，17:30 预留充足推理时间
+    SCHEDULED_PREDICT_DLT_MINUTE: int = 30
+    SCHEDULED_PREDICT_RUN_BACKTEST: bool = True  # 预测前刷新回测评分（已评分模型会跳过）
+    SCHEDULED_PREDICT_SKIP_IF_EXISTS: bool = True  # 目标日已生成过则跳过，避免重复跑
+    # 数字型彩种每日开奖，停售约 20:00~20:30，统一每天 17:00 自动预测
+    SCHEDULED_PREDICT_FC3D_HOUR: int = 17
+    SCHEDULED_PREDICT_FC3D_MINUTE: int = 0
+    SCHEDULED_PREDICT_PL3_HOUR: int = 17
+    SCHEDULED_PREDICT_PL3_MINUTE: int = 0
+    SCHEDULED_PREDICT_PL5_HOUR: int = 17
+    SCHEDULED_PREDICT_PL5_MINUTE: int = 0
 
     # Agent 相关配置
     DEEPSEEK_API_KEY: str = "your-deepseek-api-key-here"

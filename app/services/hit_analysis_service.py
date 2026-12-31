@@ -8,13 +8,17 @@
 from sqlalchemy import select, desc, func
 
 from app.core.database import AsyncSessionLocal
-from app.models.dlt_forecast import DLTForecast
-from app.models.dlt_history import DLTHistory
 from app.models.hit_analysis import HitAnalysis
-from app.models.ssq_forecast import SSQForecast
-from app.models.ssq_history import SSQHistory
-from app.services.fushi_service import evaluate_fushi_history
+from app.services.fushi_service import (
+    evaluate_fushi_history, PATTERNS_BY_LOTTERY, PRIZE_AMOUNT, PRIZE_RANK
+)
+from app.services.game_registry import forecast_model, history_model, is_digit
 from app.services.number_utils import extract_history_numbers, extract_forecast_numbers
+
+
+def _allowed_fushi_patterns(lottery_type: str) -> list:
+    """当前启用的复试档位列表（已停用的超大档位不再参与展示/评估）"""
+    return [p[2] for p in PATTERNS_BY_LOTTERY.get(lottery_type, [])]
 
 # ==================== 中奖规则配置 ====================
 # 奖级判定表：(红球命中数, 蓝球命中数) -> 奖级名称
@@ -47,24 +51,41 @@ DLT_PRIZE_RULES = {
     (0, 2): "九等奖",
 }
 
+# 数字型彩种：直选要求每一位都命中（位序敏感）
+# 福彩3D / 排列三 单注 1040 元；排列五 单注 100000 元
+DIGIT_PRIZE_RULES = {
+    "fc3d": {3: "一等奖"},
+    "pl3": {3: "一等奖"},
+    "pl5": {5: "一等奖"},
+}
+
+DIGIT_PRIZE_AMOUNT = {
+    "fc3d": {"一等奖": 1040},
+    "pl3": {"一等奖": 1040},
+    "pl5": {"一等奖": 100000},
+}
+
 # 奖级展示顺序（用于汇总统计）
 PRIZE_ORDER = ["一等奖", "二等奖", "三等奖", "四等奖", "五等奖",
                "六等奖", "七等奖", "八等奖", "九等奖", "未中奖"]
+
+# 单注投注金额（双色球、大乐透均为 2 元/注）
+UNIT_BET_AMOUNT = 2
 
 
 def _get_models(lottery_type):
     """
     返回彩种对应的 (历史开奖模型, 预测记录模型)。
     """
-    if lottery_type == 'ssq':
-        return SSQHistory, SSQForecast
-    return DLTHistory, DLTForecast
+    return history_model(lottery_type), forecast_model(lottery_type)
 
 
 def _judge_prize(lottery_type, red_hits, blue_hits):
     """
     按官方规则判定奖级，未中奖返回 "未中奖"。
     """
+    if is_digit(lottery_type):
+        return DIGIT_PRIZE_RULES.get(lottery_type, {}).get(red_hits, "未中奖")
     rules = SSQ_PRIZE_RULES if lottery_type == 'ssq' else DLT_PRIZE_RULES
     return rules.get((red_hits, blue_hits), "未中奖")
 
@@ -139,13 +160,22 @@ async def analyze_draw_hits(lottery_type='ssq', issue_num=None, draw_date=None):
     draw_reds, draw_blues = extract_history_numbers(lottery_type, hist)
 
     # 3. 逐条计算命中
+    is_digit_game = is_digit(lottery_type)
     items = []
     for f in forecasts:
         f_reds, f_blues = extract_forecast_numbers(lottery_type, f)
-        hit_red_numbers = sorted(set(f_reds) & set(draw_reds))
-        hit_blue_numbers = sorted(set(f_blues) & set(draw_blues))
-        red_hits = len(hit_red_numbers)
-        blue_hits = len(hit_blue_numbers)
+        if is_digit_game:
+            # 数字型直选：按位比对，命中位序列表即命中数量（位序敏感）
+            hit_red_numbers = [i + 1 for i, (a, b) in
+                               enumerate(zip(f_reds, draw_reds)) if a == b]
+            hit_blue_numbers = []
+            red_hits = len(hit_red_numbers)
+            blue_hits = 0
+        else:
+            hit_red_numbers = sorted(set(f_reds) & set(draw_reds))
+            hit_blue_numbers = sorted(set(f_blues) & set(draw_blues))
+            red_hits = len(hit_red_numbers)
+            blue_hits = len(hit_blue_numbers)
         prize = _judge_prize(lottery_type, red_hits, blue_hits)
         items.append({
             "model_version": f.model_version,
@@ -173,12 +203,54 @@ async def analyze_draw_hits(lottery_type='ssq', issue_num=None, draw_date=None):
         count = sum(1 for x in items if x["total_hits"] == total)
         hit_distribution.append({"total_hits": total, "count": count})
 
-    # 6. 奖级汇总
+    # 6. 奖级汇总 + 金额/中奖比例统计
+    unit_bet = UNIT_BET_AMOUNT
+    # 数字型彩种没有复式档位，奖级金额走独立固定奖金表
+    fixed_amounts = PRIZE_AMOUNT.get(lottery_type, DIGIT_PRIZE_AMOUNT.get(lottery_type, {}))
     prize_summary = []
+    total_prize_amount = 0
+    float_prize_count = 0
     for prize in PRIZE_ORDER:
         count = sum(1 for x in items if x["prize"] == prize)
-        if count:
-            prize_summary.append({"prize": prize, "count": count})
+        if not count or prize == "未中奖":
+            continue
+        unit_amount = fixed_amounts.get(prize)
+        is_float = unit_amount is None      # 一、二等奖为浮动奖，金额待官方公告
+        subtotal = 0 if is_float else unit_amount * count
+        if is_float:
+            float_prize_count += count
+        total_prize_amount += subtotal
+        prize_summary.append({
+            "prize": prize,
+            "count": count,
+            "unit_amount": unit_amount,
+            "subtotal": subtotal,
+            "is_float": is_float,
+        })
+
+    total_bet_count = len(items)
+    total_bet_amount = total_bet_count * unit_bet
+    win_count = sum(1 for x in items if x["prize"] != "未中奖")
+    win_ratio = round(win_count / total_bet_count * 100, 2) if total_bet_count else 0.0
+    roi = round(total_prize_amount / total_bet_amount * 100, 2) if total_bet_amount else 0.0
+    best_prize = min(
+        (x["prize"] for x in items if x["prize"] != "未中奖"),
+        key=lambda p: PRIZE_RANK.get(p, 99),
+        default=None
+    )
+
+    prize_stats = {
+        "unit_bet_amount": unit_bet,
+        "total_bet_count": total_bet_count,
+        "total_bet_amount": total_bet_amount,
+        "win_count": win_count,
+        "win_ratio": win_ratio,
+        "fixed_prize_amount": total_prize_amount,   # 仅固定奖级（三~九等奖）
+        "float_prize_count": float_prize_count,    # 一、二等奖注数（浮动奖）
+        "roi": roi,                                 # 固定奖回收率（%）
+        "net_profit": total_prize_amount - total_bet_amount,
+        "best_prize": best_prize,
+    }
 
     # 7. 复试方案历史命中（自动从 hit_analysis 表取；已开奖则自动评估）
     fushi_plans = []
@@ -196,9 +268,11 @@ async def analyze_draw_hits(lottery_type='ssq', issue_num=None, draw_date=None):
             "blue": draw_blues
         },
         "total_forecasts": len(items),
-        "win_count": sum(1 for x in items if x["prize"] != "未中奖"),
+        "win_count": win_count,
+        "win_ratio": win_ratio,
         "hit_distribution": hit_distribution,
         "prize_summary": prize_summary,
+        "prize_stats": prize_stats,
         "items": items,
         # ===== 复试方案命中 =====
         "fushi_plans": fushi_plans,
@@ -214,14 +288,19 @@ async def _fetch_fushi_hit_plans(lottery_type: str, forecast_date) -> list:
     - 已存在但未评估 → 回填命中与奖金
     """
     from datetime import date as _date_type
+    # 数字型彩种无复式档位，直接返回空（页面不展示复试卡片）
+    if lottery_type not in PATTERNS_BY_LOTTERY:
+        return []
     target = forecast_date if isinstance(forecast_date, _date_type) else \
         _date_type.fromisoformat(str(forecast_date))
 
     async with AsyncSessionLocal() as db:
+        allowed_patterns = _allowed_fushi_patterns(lottery_type)
         rows = (await db.execute(
             select(HitAnalysis).where(
                 HitAnalysis.lottery_type == lottery_type,
                 HitAnalysis.forecast_date == target,
+                HitAnalysis.pattern.in_(allowed_patterns),
             ).order_by(HitAnalysis.pattern)
         )).scalars().all()
 
@@ -237,10 +316,12 @@ async def _fetch_fushi_hit_plans(lottery_type: str, forecast_date) -> list:
         await evaluate_fushi_history(lottery_type, target)
         # 评估完重新读一次
         async with AsyncSessionLocal() as db:
+            allowed_patterns = _allowed_fushi_patterns(lottery_type)
             rows = (await db.execute(
                 select(HitAnalysis).where(
                     HitAnalysis.lottery_type == lottery_type,
                     HitAnalysis.forecast_date == target,
+                    HitAnalysis.pattern.in_(allowed_patterns),
                 ).order_by(HitAnalysis.pattern)
             )).scalars().all()
 

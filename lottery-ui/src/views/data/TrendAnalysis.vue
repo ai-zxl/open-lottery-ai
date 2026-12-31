@@ -3,8 +3,9 @@
     <!-- ===== 工具栏 ===== -->
     <div class="trend-toolbar">
       <el-radio-group v-model="lotteryType" size="default" @change="loadTrend">
-        <el-radio-button value="ssq">🟥 双色球</el-radio-button>
-        <el-radio-button value="dlt">🟧 大乐透</el-radio-button>
+        <el-radio-button v-for="game in GAME_LIST" :key="game.code" :value="game.code">
+          {{ game.icon }} {{ game.name }}
+        </el-radio-button>
       </el-radio-group>
       <el-select v-model="periods" size="default" style="width:160px;" @change="loadTrend">
         <el-option :value="30" label="最近 30 期" />
@@ -60,7 +61,7 @@
             size="large"
             effect="dark"
           >
-            {{ String(item.number).padStart(2, '0') }} · {{ item.count }}次
+            {{ fmtBall(item.number) }} · {{ item.count }}次
           </el-tag>
         </div>
         <div class="hc-section">
@@ -71,32 +72,34 @@
             class="hc-tag ball-gray-tag"
             size="large"
           >
-            {{ String(item.number).padStart(2, '0') }} · 漏{{ item.missing }}期
+            {{ fmtBall(item.number) }} · 漏{{ item.missing }}期
           </el-tag>
         </div>
-        <div class="hc-section">
-          <span class="hc-title">🔥 {{ blueName }}热号 TOP5</span>
-          <el-tag
-            v-for="item in trendData.summary.hot_blue"
-            :key="'hb' + item.number"
-            class="hc-tag ball-blue-tag"
-            size="large"
-            effect="dark"
-          >
-            {{ String(item.number).padStart(2, '0') }} · {{ item.count }}次
-          </el-tag>
-        </div>
-        <div class="hc-section">
-          <span class="hc-title">❄️ {{ blueName }}冷号（遗漏最久）TOP5</span>
-          <el-tag
-            v-for="item in trendData.summary.cold_blue"
-            :key="'cb' + item.number"
-            class="hc-tag ball-gray-tag"
-            size="large"
-          >
-            {{ String(item.number).padStart(2, '0') }} · 漏{{ item.missing }}期
-          </el-tag>
-        </div>
+        <template v-if="showBlue">
+          <div class="hc-section">
+            <span class="hc-title">🔥 {{ blueName }}热号 TOP5</span>
+            <el-tag
+              v-for="item in trendData.summary.hot_blue"
+              :key="'hb' + item.number"
+              class="hc-tag ball-blue-tag"
+              size="large"
+              effect="dark"
+            >
+              {{ fmtBall(item.number) }} · {{ item.count }}次
+            </el-tag>
+          </div>
+          <div class="hc-section">
+            <span class="hc-title">❄️ {{ blueName }}冷号（遗漏最久）TOP5</span>
+            <el-tag
+              v-for="item in trendData.summary.cold_blue"
+              :key="'cb' + item.number"
+              class="hc-tag ball-gray-tag"
+              size="large"
+            >
+              {{ fmtBall(item.number) }} · 漏{{ item.missing }}期
+            </el-tag>
+          </div>
+        </template>
       </div>
 
       <!-- ===== 频率图表 ===== -->
@@ -107,7 +110,7 @@
             <div ref="redFreqRef" class="chart-box chart-tall"></div>
           </div>
         </el-col>
-        <el-col :xs="24" :md="12">
+        <el-col v-if="showBlue" :xs="24" :md="12">
           <div class="chart-card">
             <div class="chart-title">🔵 {{ blueName }}号码出现频率</div>
             <div ref="blueFreqRef" class="chart-box chart-tall"></div>
@@ -123,7 +126,7 @@
             <div ref="redMissRef" class="chart-box chart-tall"></div>
           </div>
         </el-col>
-        <el-col :xs="24" :md="12">
+        <el-col v-if="showBlue" :xs="24" :md="12">
           <div class="chart-card">
             <div class="chart-title">🔵 {{ blueName }}当前遗漏期数</div>
             <div ref="blueMissRef" class="chart-box chart-tall"></div>
@@ -159,11 +162,13 @@
 </template>
 
 <script setup>
-import { nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import * as echarts from 'echarts'
 import { Loading, Refresh } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 import { getTrendData } from '@/api/data'
+
+import { GAME_LIST, blueLabel, hasBlue, isDigit, redLabel } from '@/config/games'
 
 const lotteryType = ref('ssq')
 const periods = ref(100)
@@ -173,6 +178,15 @@ const trendData = ref(null)
 // 红蓝名称随彩种切换
 const redName = ref('红球')
 const blueName = ref('蓝球')
+
+// 数字型彩种没有后区，后区图表与卡片不展示
+const showBlue = computed(() => hasBlue(lotteryType.value))
+
+// 号码展示：数字型为单个数字，选号型补零
+const fmtBall = (n) => {
+  if (n === null || n === undefined || n === '') return '-'
+  return isDigit(lotteryType.value) ? String(n) : String(n).padStart(2, '0')
+}
 
 // 图表 DOM 引用
 const redFreqRef = ref(null)
@@ -322,9 +336,11 @@ const renderCharts = () => {
     if (!d) return
 
     ensureChart('redFreq', redFreqRef.value)?.setOption(buildFreqOption(d.red.frequency, '#f56c6c', redName.value), true)
-    ensureChart('blueFreq', blueFreqRef.value)?.setOption(buildFreqOption(d.blue.frequency, '#409EFF', blueName.value), true)
     ensureChart('redMiss', redMissRef.value)?.setOption(buildMissOption(d.red.missing, redName.value), true)
-    ensureChart('blueMiss', blueMissRef.value)?.setOption(buildMissOption(d.blue.missing, blueName.value), true)
+    if (showBlue.value) {
+      ensureChart('blueFreq', blueFreqRef.value)?.setOption(buildFreqOption(d.blue.frequency, '#409EFF', blueName.value), true)
+      ensureChart('blueMiss', blueMissRef.value)?.setOption(buildMissOption(d.blue.missing, blueName.value), true)
+    }
     ensureChart('trendLine', trendLineRef.value)?.setOption(buildTrendLineOption(d.trend), true)
     ensureChart('oddEven', oddEvenRef.value)?.setOption(buildPieOption([
       { name: '奇数', value: d.summary.odd_even.odd, itemStyle: { color: '#f56c6c' } },
@@ -343,8 +359,8 @@ const renderCharts = () => {
 // 加载走势数据
 const loadTrend = async () => {
   loading.value = true
-  redName.value = lotteryType.value === 'ssq' ? '红球' : '前区'
-  blueName.value = lotteryType.value === 'ssq' ? '蓝球' : '后区'
+  redName.value = redLabel(lotteryType.value)
+  blueName.value = blueLabel(lotteryType.value)
   try {
     trendData.value = await getTrendData(lotteryType.value, periods.value)
   } catch (e) {

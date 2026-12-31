@@ -31,13 +31,13 @@
           <el-icon><DataAnalysis /></el-icon>
           <span>预测分析</span>
         </el-menu-item>
-        <el-menu-item index="/diagnostic">
-          <el-icon><Aim /></el-icon>
-          <span>真实性诊断</span>
+        <el-menu-item index="/evaluation">
+          <el-icon><DataAnalysis /></el-icon>
+          <span>算法评估</span>
         </el-menu-item>
         <el-menu-item index="/hit-analysis">
           <el-icon><DataLine /></el-icon>
-          <span>数据分析</span>
+          <span>历史数据分析</span>
         </el-menu-item>
       </el-menu>
 
@@ -75,13 +75,13 @@
             <el-icon><DataAnalysis /></el-icon>
             <span>预测分析</span>
           </el-menu-item>
-          <el-menu-item index="/diagnostic">
-            <el-icon><Aim /></el-icon>
-            <span>真实性诊断</span>
+          <el-menu-item index="/evaluation">
+            <el-icon><DataAnalysis /></el-icon>
+            <span>算法评估</span>
           </el-menu-item>
           <el-menu-item index="/hit-analysis">
-          <el-icon><DataLine /></el-icon>
-          <span>数据分析</span>
+            <el-icon><DataLine /></el-icon>
+            <span>历史数据分析</span>
           </el-menu-item>
         </el-menu>
       </el-drawer>
